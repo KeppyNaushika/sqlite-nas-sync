@@ -171,6 +171,7 @@ function readDb(db: Database.Database, dataTables: readonly string[]): RawDb {
     '_sns_hidden',
     '_sns_unplaceable',
     '_sns_dirty',
+    '_sns_pending',
   ]) {
     read(name, `SELECT * FROM "${name}" ORDER BY rowid`)
   }

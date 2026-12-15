@@ -443,9 +443,34 @@ function applyPlan(
         .map(() => '?')
         .join(', ')})`
     ).run(...applied)
+    // 反映が済んだので、取り込みの印を消し、反映に使ったスキーマの文を残す（付則5）
+    db.prepare(
+      `DELETE FROM "_sns_pending" WHERE "tableName" IN (${applied
+        .map(() => '?')
+        .join(', ')})`
+    ).run(...applied)
+    writeAppliedSchemas(db, plan)
   }
   lowerFlag(db)
   return { applied, violations, counts }
+}
+
+/**
+ * 反映に使ったスキーマの文を `_sns_schema` に残す（付則5）。前と同じなら書かない。
+ *
+ * 表を作り直してトリガーが無くなったとき、`setupSync` の移行がこの文で、作り直す直前のユーザーテーブルの内容を計算し直す。
+ */
+function writeAppliedSchemas(db: Database.Database, plan: RebuildPlan): void {
+  const statement = db.prepare(
+    `INSERT INTO "_sns_schema" ("tableName", "ddl", "indexes") VALUES (?, ?, ?)
+     ON CONFLICT ("tableName") DO UPDATE SET
+       "ddl" = "excluded"."ddl", "indexes" = "excluded"."indexes"
+     WHERE "_sns_schema"."ddl" IS NOT "excluded"."ddl"
+        OR "_sns_schema"."indexes" IS NOT "excluded"."indexes"`
+  )
+  for (const schema of plan.schemas) {
+    statement.run(schema.table, schema.ddl, JSON.stringify(schema.indexes))
+  }
 }
 
 function raiseFlag(db: Database.Database): void {

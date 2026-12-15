@@ -65,6 +65,7 @@ import {
 } from './triggers'
 import { SqlValue } from './versions'
 import { hasTextAffinity, keyMatchSql } from './key-lookup'
+import { UnrecordedTable, findUnrecordedChanges } from './unrecorded'
 
 /** {@link migrateToRows} の設定。 */
 interface RowsMigrationOptions {
@@ -214,7 +215,17 @@ export function migrateToRows(
     }
     createRowsTables(db, specs, instanceId)
 
-    // 5. 表ごとに、中身を入れる／列の増減へ追従する。どちらも `_changelog` に通知を書かない
+    // 4.5. トリガーが無かった表で、その間の変更を見つける（付則5）。
+    //      最後に把握していた内容は古い形の版から計算するので、下の 5 で列の形をそろえる前に行う。
+    //      対象は前から `_sns_rows_<表>` があった表だけである。今作った表は、下の 5 がユーザーテーブルから写す
+    const unrecorded = findUnrecordedChanges(
+      db,
+      specs.filter((spec) => existed.get(spec.name) === true)
+    )
+    result.warnings.push(...unrecorded.warnings)
+
+    // 5. 表ごとに、中身を入れる／列の増減へ追従する。どちらも `_changelog` に通知を書かない。
+    //    記録できなかった変更は、列の形をそろえたあとで記録し、通知を書く
     let seeded = false
     let rewritten = false
     for (const spec of specs) {
@@ -224,13 +235,25 @@ export function migrateToRows(
         const shape = reconcileColumns(db, spec, result)
         report.addedColumns = shape.added
         report.removedColumns = shape.removed
+        const found = unrecorded.tables.get(spec.name)
         if (shape.added.length > 0 || shape.removed.length > 0) {
           // §3.9 の D: その表のトリガー4本を落として作り直す
           dropRowsTriggers(db, [spec])
-          // §3.9 の E: 全行を新しい版として書き直す
-          report.rows = rewriteRowsWithNewVersions(db, spec, instanceId)
+          // §3.9 の E: 全行を新しい版として書き直す。
+          // 変わっていない行は版の値を使い、増えた列だけユーザーテーブルから取る（付則5）
+          report.rows = rewriteRowsWithNewVersions(db, spec, instanceId, {
+            adopt: found?.changed ?? new Set(),
+            added: shape.added,
+          })
           report.rewritten = true
           rewritten = true
+          if (found !== undefined) recordDeletions(db, spec, found, instanceId)
+        } else if (found !== undefined) {
+          recordUnrecorded(db, spec, found, instanceId)
+          report.rows = countOf(
+            db,
+            `SELECT COUNT(*) AS n FROM ${escapeIdentifier(rowsTableName(spec.name))}`
+          )
         } else {
           report.rows = countOf(
             db,
@@ -242,6 +265,10 @@ export function migrateToRows(
         seeded = true
       }
     }
+
+    // 記録に使った主キーの一時の表を片づける。接続を閉じるまで temp に残さない
+    db.exec(`DROP TABLE IF EXISTS "temp"."_sns_keys_adopt"`)
+    db.exec(`DROP TABLE IF EXISTS "temp"."_sns_keys_only"`)
 
     // 6. トリガーを作る（落としたものはここで戻る）
     createRowsTriggers(db, specs)
@@ -362,6 +389,7 @@ const TABLE_NAME_COLUMNS: readonly { table: string; column: string }[] = [
 const TABLE_NAME_KEYED: readonly string[] = [
   '_sns_tick',
   '_sns_dirty',
+  '_sns_pending',
   '_sns_shown',
   '_sns_hidden',
   '_sns_unplaceable',
@@ -449,6 +477,13 @@ function respellTable(
     db.prepare(
       `DELETE FROM ${escapeIdentifier(table)} WHERE ${matches('"tableName"')}`
     ).run(name, name)
+  }
+  // 残したスキーマの文は古い綴りの表名を含むので、そろえずに捨てる。
+  // 次の作り直しの計算は今のスキーマを使い、反映が新しい綴りで残し直す
+  if (tableExists(db, '_sns_schema')) {
+    db.prepare(
+      `DELETE FROM "_sns_schema" WHERE "tableName" = ? COLLATE NOCASE`
+    ).run(name)
   }
   for (const { table, column } of TABLE_NAME_COLUMNS) {
     const present = (
@@ -780,23 +815,42 @@ function seedRowsTable(
   return statement.run(instanceId).changes
 }
 
+/** {@link rewriteRowsWithNewVersions} の設定。 */
+interface RewriteOptions {
+  /** 書き直す行（ユーザーテーブルの主キーの値の正規形）。省略すると全行 */
+  only?: ReadonlySet<string>
+  /**
+   * ユーザーテーブルの値を版にする行（主キーの値の正規形）。ほかの行は、版があれば版の値を使う。
+   * 省略すると全行でユーザーテーブルの値を使う
+   */
+  adopt?: ReadonlySet<string>
+  /** 増えた列。版の値を使う行でも、この列はユーザーテーブルの値を使う */
+  added?: readonly string[]
+}
+
 /**
- * 列の増減があった表を、**全行まるごと新しい版で書き直す**（§3.9 の E）。
+ * ユーザーテーブルの行を、新しい版で書き直す（§3.9 の E、付則5）。
+ *
+ * 列の増減があった表では全行を書き直す。
+ * **既定値を1回評価して埋める形は採らない** —— 評価のたびに変わる既定値では、端末ごとに違う値が同じ版の鍵で入り、永久に食い違う。
+ * `adopt` を渡したときは、その行だけユーザーテーブルの値を使い、ほかの行は版の値に増えた列の値を足す。
+ * ユーザーテーブルの値は、統合による外部キーの読み替えなど作り直しが入れた形なので、変わっていない行でそれを版にすると、読み替えが変更として固まる。
+ * 反映していない取り込みのある表では、取り込んだ変更を古い値で戻すことにもなる。
  *
  * `_sns_ts` は §1.2.1 の3項の最大、`_sns_lamport` は進めた値、`_sns_instance` は自分。
- * **既定値を1回評価して埋める形は採らない** —— 評価のたびに変わる既定値では、
- * 端末ごとに違う値が同じ版の鍵で入り、永久に食い違う。
  */
 function rewriteRowsWithNewVersions(
   db: Database.Database,
   spec: RowsTableSpec,
-  instanceId: string
+  instanceId: string,
+  options: RewriteOptions = {}
 ): number {
   const rows = rowsTableName(spec.name)
   const columns = syncedColumns(db, spec.name)
   const pk = primaryKeyColumn(db, spec.name)
   const trueId = trueIdSql(spec, pk)
   const keyText = `CAST(${trueId} AS TEXT)`
+  const appKey = `CAST(${escapeIdentifier(spec.name)}.${escapeIdentifier(pk.name)} AS TEXT)`
   // 表ごとに1つ進めれば足りる。版の鍵は `(t, k, iid, L, 種類)` なので、
   // 行が違えば同じ L でも重ならない
   const lamport = bumpLamport(db)
@@ -807,6 +861,13 @@ function rewriteRowsWithNewVersions(
     `(SELECT ${escapeIdentifier(VERSION_COLUMNS.ts)} FROM "_tombstone"
         WHERE "tableName" = ${quoteLiteral(spec.name)} AND "recordId" = ${keyText})`,
   ])
+  const adopt =
+    options.adopt === undefined ? null : fillKeys(db, 'adopt', options.adopt)
+  const only =
+    options.only === undefined ? null : fillKeys(db, 'only', options.only)
+  const added = new Set(
+    (options.added ?? []).map((name) => foldIdentifier(name))
+  )
   const names = columns
     .map((column) => escapeIdentifier(column.name))
     .concat([
@@ -815,11 +876,14 @@ function rewriteRowsWithNewVersions(
       escapeIdentifier(VERSION_COLUMNS.instance),
     ])
   const values = columns
-    .map((column) =>
-      foldIdentifier(column.name) === foldIdentifier(pk.name)
-        ? trueId
-        : `${escapeIdentifier(spec.name)}.${escapeIdentifier(column.name)}`
-    )
+    .map((column) => {
+      if (foldIdentifier(column.name) === foldIdentifier(pk.name)) return trueId
+      const app = `${escapeIdentifier(spec.name)}.${escapeIdentifier(column.name)}`
+      if (adopt === null || added.has(foldIdentifier(column.name))) return app
+      return `(CASE WHEN "r".${escapeIdentifier(pk.name)} IS NOT NULL
+                    AND ${appKey} NOT IN (SELECT "k" FROM ${adopt})
+               THEN "r".${escapeIdentifier(column.name)} ELSE ${app} END)`
+    })
     .concat([newTs, String(lamport), '?'])
   const assignments = columns
     .filter((column) => foldIdentifier(column.name) !== foldIdentifier(pk.name))
@@ -832,14 +896,118 @@ function rewriteRowsWithNewVersions(
       `${escapeIdentifier(VERSION_COLUMNS.lamport)} = "excluded".${escapeIdentifier(VERSION_COLUMNS.lamport)}`,
       `${escapeIdentifier(VERSION_COLUMNS.instance)} = "excluded".${escapeIdentifier(VERSION_COLUMNS.instance)}`,
     ])
+  const held =
+    adopt === null
+      ? ''
+      : `LEFT JOIN ${escapeIdentifier(rows)} AS "r"
+           ON "r".${escapeIdentifier(pk.name)} = ${trueId}`
+  const filter =
+    only === null ? 'true' : `${appKey} IN (SELECT "k" FROM ${only})`
   db.prepare(
     `INSERT INTO ${escapeIdentifier(rows)} (${names.join(', ')})
-     SELECT ${values.join(', ')} FROM ${escapeIdentifier(spec.name)}
-     WHERE true
+     SELECT ${values.join(', ')} FROM ${escapeIdentifier(spec.name)} ${held}
+     WHERE ${filter}
      ON CONFLICT (${escapeIdentifier(pk.name)}) DO UPDATE SET
        ${assignments.join(',\n       ')}`
   ).run(instanceId)
   return countOf(db, `SELECT COUNT(*) AS n FROM ${escapeIdentifier(rows)}`)
+}
+
+/**
+ * 主キーの正規形の集合を一時の表に入れ、その表の名前を返す。
+ *
+ * 一時の表は接続ごとのもので、DB のファイルには残らない。呼ぶたびに中身を入れ直す。
+ */
+function fillKeys(
+  db: Database.Database,
+  purpose: 'adopt' | 'only',
+  keys: ReadonlySet<string>
+): string {
+  const name = `"temp"."_sns_keys_${purpose}"`
+  db.exec(
+    `CREATE TEMP TABLE IF NOT EXISTS "_sns_keys_${purpose}" ("k" TEXT PRIMARY KEY)`
+  )
+  db.exec(`DELETE FROM ${name}`)
+  const insert = db.prepare(`INSERT INTO ${name} ("k") VALUES (?)`)
+  for (const key of keys) insert.run(key)
+  return name
+}
+
+/**
+ * 記録できなかった変更を記録する（付則5）。列の増減が無かった表で使う。
+ *
+ * 内容が変わった行と増えた行は、ユーザーテーブルの値で新しい版を書く。
+ * 消えた行は削除の版を書く。どちらも `_changelog` で告げる。
+ */
+function recordUnrecorded(
+  db: Database.Database,
+  spec: RowsTableSpec,
+  found: UnrecordedTable,
+  instanceId: string
+): void {
+  if (found.changed.size > 0) {
+    rewriteRowsWithNewVersions(db, spec, instanceId, { only: found.changed })
+    const pk = primaryKeyColumn(db, spec.name)
+    const notify = db.prepare(
+      `INSERT INTO "_changelog" ("tableName", "recordId", "operation", "changedAt")
+       SELECT ${quoteLiteral(spec.name)}, CAST(${trueIdSql(spec, pk)} AS TEXT), 'UPDATE', ${NOW_SQL}
+         FROM ${escapeIdentifier(spec.name)}
+        WHERE CAST(${escapeIdentifier(spec.name)}.${escapeIdentifier(pk.name)} AS TEXT) IN (SELECT "k" FROM "temp"."_sns_keys_only")
+       ON CONFLICT DO NOTHING`
+    )
+    notify.run()
+  }
+  recordDeletions(db, spec, found, instanceId)
+}
+
+/**
+ * 消えた行に削除の版を書く（付則5、原則2・原則3）。
+ *
+ * 削除を実行した時刻は分からないので、記録した時刻を使い、手元の版の時刻まで引き上げる。
+ * 統合されていた行は、`found.deleted` に後ろに隠れていた主キーも入っている。
+ */
+function recordDeletions(
+  db: Database.Database,
+  spec: RowsTableSpec,
+  found: UnrecordedTable,
+  instanceId: string
+): void {
+  if (found.deleted.length === 0) return
+  const rows = escapeIdentifier(rowsTableName(spec.name))
+  const pk = escapeIdentifier(primaryKeyColumn(db, spec.name).name)
+  const table = quoteLiteral(spec.name)
+  const lamport = bumpLamport(db)
+  const deletedAt = timestampSql(db, spec) === 'NULL' ? 'NULL' : NOW_SQL
+  const ts = maxTsSql([
+    deletedAt,
+    `(SELECT ${escapeIdentifier(VERSION_COLUMNS.ts)} FROM ${rows} WHERE CAST(${pk} AS TEXT) = @id)`,
+    `(SELECT ${escapeIdentifier(VERSION_COLUMNS.ts)} FROM "_tombstone" WHERE "tableName" = ${table} AND "recordId" = @id)`,
+  ])
+  const tombstone = db.prepare(
+    `INSERT INTO "_tombstone" ("tableName", "recordId", "deletedAt", ${escapeIdentifier(
+      VERSION_COLUMNS.ts
+    )}, ${escapeIdentifier(VERSION_COLUMNS.lamport)}, ${escapeIdentifier(
+      VERSION_COLUMNS.instance
+    )})
+     VALUES (${table}, @id, ${NOW_SQL}, ${ts}, ${lamport}, @instance)
+     ON CONFLICT ("tableName", "recordId") DO UPDATE SET
+       "deletedAt" = "excluded"."deletedAt",
+       ${escapeIdentifier(VERSION_COLUMNS.ts)} = "excluded".${escapeIdentifier(VERSION_COLUMNS.ts)},
+       ${escapeIdentifier(VERSION_COLUMNS.lamport)} = "excluded".${escapeIdentifier(VERSION_COLUMNS.lamport)},
+       ${escapeIdentifier(VERSION_COLUMNS.instance)} = "excluded".${escapeIdentifier(VERSION_COLUMNS.instance)}`
+  )
+  // 進めた lamport は手元のどの版よりも大きい（不変条件 C）ので、削除の版は行の版に勝つ
+  const drop = db.prepare(`DELETE FROM ${rows} WHERE CAST(${pk} AS TEXT) = ?`)
+  const notify = db.prepare(
+    `INSERT INTO "_changelog" ("tableName", "recordId", "operation", "changedAt")
+     VALUES (${table}, ?, 'DELETE', ${NOW_SQL})
+     ON CONFLICT DO NOTHING`
+  )
+  for (const id of found.deleted) {
+    tombstone.run({ id, instance: instanceId })
+    drop.run(id)
+    notify.run(id)
+  }
 }
 
 /** `_sns_clock.lamport` を1つ進めて、進めたあとの値を返す。 */

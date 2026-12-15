@@ -152,6 +152,7 @@ function only(plan: RebuildPlan, names: readonly string[]): RebuildPlan {
   return {
     token: plan.token,
     apply: plan.apply.filter((table) => keep.has(table.name)),
+    schemas: plan.schemas.filter((schema) => keep.has(schema.table)),
     shown: plan.shown.filter((row) => keep.has(row.table)),
     hidden: plan.hidden.filter((row) => keep.has(row.table)),
     unplaceable: plan.unplaceable.filter((row) => keep.has(row.table)),

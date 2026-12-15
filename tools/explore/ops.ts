@@ -106,6 +106,15 @@ export type Op =
     }
   /** changelog の頭を、いちばん遅れている相手の読み位置の1つ先まで削る（＝フルマージへ落とす） */
   | { kind: 'pruneChangelog' }
+  /**
+   * **トリガーの無い間に書く**（docs/principles.md 付則5）。
+   *
+   * アプリが `close()` して表を作り直し、その間に `op` を書き、`setupSync` し直した形。
+   * 同期する表のトリガーを全部落としてから `op` を当て、`migrateToRows` で取り付け直す
+   * （tools/explore/world.ts の applyUnrecorded）。表そのものは作り直さない。
+   * トリガーが無いことだけが、記録できなかった変更の原因だからである
+   */
+  | { kind: 'unrecorded'; op: Op }
 
 /**
  * 状態空間の辺。
@@ -375,6 +384,10 @@ export function applyOp(
       pruneChangelog(db, selfId, peers)
       results.push('prune')
       break
+    case 'unrecorded':
+      // トリガーを落として取り付け直すのはライブラリの口が要るので、世界の側で行う
+      // （tools/explore/world.ts の applyUnrecorded）。ここでは中の操作だけを当てる
+      return applyOp(db, selfId, peers, op.op)
   }
   return results.join(',')
 }
@@ -542,11 +555,18 @@ export function enumerateOps(config: ExploreConfig): Op[] {
     }
   }
 
+  // トリガーの無い間に書く操作（付則5）。既定では入れない
+  if (config.unrecorded) {
+    for (const op of [...ops]) ops.push({ kind: 'unrecorded', op })
+  }
   if (config.prune) ops.push({ kind: 'pruneChangelog' })
   // 削除を外す指定なら、ここでまとめて落とす（表ごとの分岐に入れると、表を足すたびに書き忘れる）
   return config.deletes
     ? ops
-    : ops.filter((op) => !op.kind.startsWith('delete'))
+    : ops.filter(
+        (op) =>
+          !(op.kind === 'unrecorded' ? op.op : op).kind.startsWith('delete')
+      )
 }
 
 /** 範囲の中の遷移を全部並べる。**並びは決定的であること**（ワーカー間で添字を共有する）。 */
@@ -570,9 +590,11 @@ export function enumerateTransitions(config: ExploreConfig): Transition[] {
           : []
   for (const point of points) {
     for (let client = 0; client < config.clients; client += 1) {
-      // 記録の掃除（pruneChangelog）はアプリの書き込みではないので、同期の最中には当てない
+      // 記録の掃除（pruneChangelog）はアプリの書き込みではないので、同期の最中には当てない。
+      // トリガーの無い間の書き込みは、同期を閉じてから行うものなので、同期の最中には当てない
       for (const op of ops.filter(
-        (candidate) => candidate.kind !== 'pruneChangelog'
+        (candidate) =>
+          candidate.kind !== 'pruneChangelog' && candidate.kind !== 'unrecorded'
       )) {
         transitions.push({ kind: 'syncWrite', client, op, point })
       }
@@ -647,5 +669,7 @@ function describeOp(who: string, op: Op): string {
       return `${who}: DELETE FROM ${op.table} WHERE id = ${q(op.id)}; そのうえで ${NEW_OP_TABLES[op.table].insert} に (${q(op.id)}, ${q(op.value)}, …, ${q(op.at)}) を入れる（消してすぐ同じ id で作り直す）`
     case 'pruneChangelog':
       return `${who}: DELETE FROM _changelog WHERE id <= (相手の _sync_state.lastSeenId の最小値 + 1)（相手をフルマージへ落とす）`
+    case 'unrecorded':
+      return `${who}: 同期する表のトリガーを全部落とし、${describeOp(who, op.op).replace(`${who}: `, '')} を書き、migrateToRows(${who}.db) で取り付け直す（トリガーの無い間の変更。付則5）`
   }
 }

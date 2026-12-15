@@ -108,6 +108,8 @@ const INTERNAL_TABLE_COLUMNS: ReadonlyMap<string, readonly string[]> = new Map([
   ['_sns_clock', ['onlyRow', 'lamport', 'instanceId']],
   ['_sns_tick', ['tableName', 'tick']],
   ['_sns_dirty', ['tableName']],
+  ['_sns_pending', ['tableName']],
+  ['_sns_schema', ['tableName', 'ddl', 'indexes']],
   ['_sns_shown', ['tableName', 'trueId', 'shownId']],
   ['_sns_hidden', ['tableName', 'trueId', 'winnerId']],
   ['_sns_unplaceable', ['tableName', 'trueId']],
