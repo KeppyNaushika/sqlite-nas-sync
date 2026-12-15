@@ -229,10 +229,16 @@ export function setupSync(config: SyncConfig): SyncInstance {
   const syncedTableNames = tables.map((t) => t.name)
 
   // 内部状態
-  let intervalHandle: ReturnType<typeof setInterval> | null = null
+  /** 定期同期の次の回を待っているタイマー。同期の実行中は無い */
+  let timer: ReturnType<typeof setTimeout> | null = null
+  /** `start()` で定期同期を始めてから、`stop()` するまで */
+  let isRunning = false
+  let intervalMs = resolvedConfig.intervalMs ?? DEFAULTS.intervalMs
   let isSyncing = false
-  /** 実行中の同期。`close` が終わりを待つために持つ */
+  /** 実行中の同期。`close` と、待っている呼び出しが終わりを待つために持つ */
   let currentSync: Promise<SyncResult> | null = null
+  /** 実行中の同期の終わりを待っている、次の1回 */
+  let queuedSync: Promise<SyncResult> | null = null
   let isClosed = false
   let lastSyncedAt: Date | null = null
   let lastResult: SyncResult | null = null
@@ -249,21 +255,13 @@ export function setupSync(config: SyncConfig): SyncInstance {
     }
   }
 
-  const instance: SyncInstance = {
-    async syncNow(): Promise<SyncResult> {
-      if (isClosed) {
-        throw new Error('Sync instance is closed')
-      }
-      if (isSyncing) {
-        throw new Error('Sync already in progress')
-      }
-
-      isSyncing = true
-      emit('sync:start')
-
+  /** 同期を1回実行する。呼ぶのは同期が実行中でないときだけ */
+  async function runSync(): Promise<SyncResult> {
+    isSyncing = true
+    emit('sync:start')
+    const running = (async (): Promise<SyncResult> => {
       try {
-        currentSync = performSync(db, resolvedConfig, tables, runtime)
-        const result = await currentSync
+        const result = await performSync(db, resolvedConfig, tables, runtime)
         // `setupSync` で気づいたことは、最初の1回の結果に載せて持ち主へ渡す
         if (setupWarnings.length > 0) {
           result.warnings.unshift(...setupWarnings)
@@ -280,27 +278,86 @@ export function setupSync(config: SyncConfig): SyncInstance {
         isSyncing = false
         currentSync = null
       }
-    },
+    })()
+    currentSync = running
+    return running
+  }
 
-    start(): void {
+  /** 定期同期の次の回を `delay` ミリ秒後に予約する */
+  function schedule(delay: number): void {
+    timer = setTimeout(() => {
+      timer = null
+      void instance
+        .syncNow()
+        .catch(() => {
+          // エラーは sync:error イベントで通知済み
+        })
+        .finally(() => {
+          // 前の回が終わってから次の待ちを始めるので、同期が間隔より長くかかっても重ならない
+          if (isRunning && !isClosed && timer === null) schedule(intervalMs)
+        })
+    }, delay)
+  }
+
+  /** 正の有限の数か。間隔と待ちの長さの検査に使う */
+  function assertDelay(name: string, value: number, allowZero: boolean): void {
+    if (!Number.isFinite(value) || value < 0 || (!allowZero && value === 0)) {
+      throw new Error(
+        `${name} must be a ${allowZero ? 'non-negative' : 'positive'} finite number of milliseconds (got ${String(value)})`
+      )
+    }
+  }
+
+  const instance: SyncInstance = {
+    async syncNow(): Promise<SyncResult> {
       if (isClosed) {
         throw new Error('Sync instance is closed')
       }
-      if (intervalHandle) return
-      const ms = resolvedConfig.intervalMs ?? DEFAULTS.intervalMs
-      intervalHandle = setInterval(async () => {
+      // 実行中の同期があれば、その終わりを待ってから1回だけ実行する。
+      // 待っている間に呼ばれた分は、同じ1回の結果を受け取る
+      if (queuedSync) return queuedSync
+      if (!isSyncing) return runSync()
+      const previous = currentSync
+      const queued = (async (): Promise<SyncResult> => {
         try {
-          await instance.syncNow()
+          await previous
         } catch {
-          // エラーは sync:error イベントで通知済み
+          // 前の回の例外は、その呼び出し元へ返っている
         }
-      }, ms)
+        queuedSync = null
+        return runSync()
+      })()
+      queuedSync = queued
+      return queued
+    },
+
+    start(options?: { initialDelayMs?: number }): void {
+      if (isClosed) {
+        throw new Error('Sync instance is closed')
+      }
+      if (isRunning) return
+      const initialDelayMs = options?.initialDelayMs ?? intervalMs
+      assertDelay('initialDelayMs', initialDelayMs, true)
+      isRunning = true
+      schedule(initialDelayMs)
+    },
+
+    setIntervalMs(ms: number): void {
+      assertDelay('intervalMs', ms, false)
+      intervalMs = ms
+      // 次の回を待っている途中なら、新しい間隔で待ち直す
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+        schedule(ms)
+      }
     },
 
     stop(): void {
-      if (intervalHandle) {
-        clearInterval(intervalHandle)
-        intervalHandle = null
+      isRunning = false
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
       }
     },
 
@@ -308,9 +365,11 @@ export function setupSync(config: SyncConfig): SyncInstance {
       if (isClosed) return
       isClosed = true
       instance.stop()
-      if (currentSync) {
+      // 実行中の同期と、その終わりを待っている次の1回が終わってから閉じる
+      for (const pending of [currentSync, queuedSync]) {
+        if (!pending) continue
         try {
-          await currentSync
+          await pending
         } catch {
           // 同期の例外は syncNow の呼び出し元へ返っている。ここでは閉じることだけを行う
         }
@@ -324,7 +383,7 @@ export function setupSync(config: SyncConfig): SyncInstance {
         isSyncing,
         lastSyncedAt,
         lastResult,
-        isRunning: intervalHandle !== null,
+        isRunning,
       }
     },
 
