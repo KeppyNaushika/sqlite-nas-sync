@@ -20,65 +20,84 @@
  * 索引（`idx_sns_shown_shown`・`idx_changelog_id`）と、`_changelog` の `sqlite_sequence` の
  * 行は、表を落とすと SQLite が一緒に消す。アプリの表とその行には触らない。
  *
+ * **規則の正本は {@link REMOVE_SYNC_QUERY} の SQL である。** `removeSync` も同じ条件で選ぶ。
+ * Node を使えない保守の手順（sqlite3 CLI など）でも同じものを取り除けるよう、公開の契約にしている。
+ * 名前は大文字と小文字を区別して比べる。ライブラリが作る名前はこの綴りだけだからである。
+ *
  * @module teardown
  */
 
 import Database from 'better-sqlite3'
-import { escapeIdentifier } from './setup/sql'
-
-/** 予約接頭辞（`rows/schema.ts` の `RESERVED_PREFIX` と同じ） */
-const RESERVED_PREFIX = '_sns_'
-
-/** 予約接頭辞を持たない、このライブラリの表 */
-const LIBRARY_TABLES: readonly string[] = [
-  '_tombstone',
-  '_changelog',
-  '_changelog_prune',
-  '_sync_state',
-  '_sync_meta',
-  '_id_merge',
-  '_heartbeat',
-]
 
 /**
- * このライブラリが使ったことのある DB かを見分ける表。
+ * このライブラリのトリガーか（`sqlite_master.name` を `name` として書いた条件）。
  *
- * どの版の `setupSync` も、旧方式なら `_sync_state`、案A なら `_sync_meta` と `_sns_` の表を
- * 作る。どれも無い DB では、`_changelog` などの名前の表があってもアプリのものなので触らない。
+ * `_sns_` で始まるもの、旧方式の `_changelog_after_{insert,update,delete}_` で始まるもの。
+ * `LIKE` は大文字と小文字を区別せず `_` を1文字に当てるので使わず、`substr` で前を比べる。
  */
-const LEDGER_TABLES: readonly string[] = ['_sync_state', '_sync_meta']
+const TRIGGER_CONDITION = `(substr(name, 1, 5) = '_sns_'
+    OR substr(name, 1, 24) = '_changelog_after_insert_'
+    OR substr(name, 1, 24) = '_changelog_after_update_'
+    OR substr(name, 1, 24) = '_changelog_after_delete_')`
 
-/** 旧方式のトリガーの接頭辞 */
-const LEGACY_TRIGGER_PREFIXES: readonly string[] = [
-  '_changelog_after_insert_',
-  '_changelog_after_update_',
-  '_changelog_after_delete_',
-]
+/**
+ * このライブラリの表か。
+ *
+ * `_sns_` で始まるもの、`_tombstone`・`_changelog`・`_changelog_prune`・`_sync_state`・`_sync_meta`、
+ * 旧方式の `_id_merge`・`_heartbeat`。
+ */
+const TABLE_CONDITION = `(substr(name, 1, 5) = '_sns_'
+    OR name IN ('_tombstone', '_changelog', '_changelog_prune', '_sync_state',
+                '_sync_meta', '_id_merge', '_heartbeat'))`
 
-const isLibraryTrigger = (name: string): boolean =>
-  name.startsWith(RESERVED_PREFIX) ||
-  LEGACY_TRIGGER_PREFIXES.some((prefix) => name.startsWith(prefix))
+/**
+ * このライブラリが使ったことのある DB か。
+ *
+ * どの版の `setupSync` も、旧方式なら `_sync_state`、案A なら `_sync_meta` と `_sns_` の表を作る。
+ * どれも無い DB では、`_changelog` などの名前の表があってもアプリのものなので触らない。
+ */
+const USED_CONDITION = `EXISTS (SELECT 1 FROM sqlite_master
+    WHERE type = 'table'
+      AND (substr(name, 1, 5) = '_sns_' OR name IN ('_sync_state', '_sync_meta')))`
 
-const isLibraryTable = (name: string): boolean =>
-  name.startsWith(RESERVED_PREFIX) || LIBRARY_TABLES.includes(name)
+/** 取り除くものを、種類・名前・順で並べる SQL（`removeSync` が使う）。 */
+const TARGETS_SQL = `SELECT 'TRIGGER' AS kind, name, 1 AS ord FROM sqlite_master
+    WHERE type = 'trigger' AND ${TRIGGER_CONDITION} AND ${USED_CONDITION}
+  UNION ALL
+  SELECT 'TABLE' AS kind, name, 2 AS ord FROM sqlite_master
+    WHERE type = 'table' AND ${TABLE_CONDITION} AND ${USED_CONDITION}`
 
-const listNames = (
-  db: Database.Database,
-  type: 'table' | 'trigger'
-): string[] =>
-  db
-    .prepare<[string], { name: string }>(
-      `SELECT name FROM sqlite_master WHERE type = ? ORDER BY name`
-    )
-    .all(type)
-    .map((row) => row.name)
+/**
+ * DB から同期の仕組みを取り除く `DROP` 文を、1行に1文ずつ返す `SELECT` 文。
+ *
+ * 結果は `BEGIN;`、トリガーの `DROP TRIGGER`、表の `DROP TABLE`、`COMMIT;` の順に並ぶ。
+ * このライブラリが使ったことのない DB では1行も返さない。
+ * 取り除く対象の規則はこの文が正本で、{@link removeSync} も同じ条件で選ぶ。
+ *
+ * Node を使えない保守の手順では、sqlite3 CLI で結果をそのまま同じ DB へ流す。
+ *
+ * ```sh
+ * sqlite3 local.sqlite "$QUERY" | sqlite3 local.sqlite
+ * ```
+ *
+ * 流す前に、その DB を開いている同期のインスタンスを閉じること。
+ */
+export const REMOVE_SYNC_QUERY = `SELECT stmt FROM (
+  SELECT 0 AS ord, '' AS name, 'BEGIN;' AS stmt WHERE ${USED_CONDITION}
+  UNION ALL
+  SELECT ord, name,
+         'DROP ' || kind || ' IF EXISTS "' || replace(name, '"', '""') || '";' AS stmt
+    FROM (${TARGETS_SQL})
+  UNION ALL
+  SELECT 3 AS ord, '' AS name, 'COMMIT;' AS stmt WHERE ${USED_CONDITION}
+) ORDER BY ord, name`
 
 /**
  * DB から同期の仕組みを取り除く。
  *
  * 1つのトランザクションで行うので、途中で失敗したら何も変わらない。トリガーを先に、
- * 表を後に落とす。このライブラリが使ったことのない DB（{@link LEDGER_TABLES} も `_sns_` の
- * 表も無い）では何もしない。
+ * 表を後に落とす。このライブラリが使ったことのない DB では何もしない。
+ * 取り除く対象は {@link REMOVE_SYNC_QUERY} と同じである。
  *
  * **この DB に対する `SyncInstance` を閉じてから呼ぶこと**（`SyncInstance.close()`）。
  * 動いているインスタンスは、取り除いた表とトリガーを作り直す。
@@ -93,23 +112,15 @@ const listNames = (
 export function removeSync(dbPath: string): string[] {
   const db = new Database(dbPath)
   try {
-    const tables = listNames(db, 'table')
-    const usedByLibrary = tables.some(
-      (name) => name.startsWith(RESERVED_PREFIX) || LEDGER_TABLES.includes(name)
-    )
-    if (!usedByLibrary) return []
-
-    const triggers = listNames(db, 'trigger').filter(isLibraryTrigger)
-    const libraryTables = tables.filter(isLibraryTable)
-    db.transaction(() => {
-      for (const trigger of triggers) {
-        db.exec(`DROP TRIGGER IF EXISTS ${escapeIdentifier(trigger)}`)
-      }
-      for (const table of libraryTables) {
-        db.exec(`DROP TABLE IF EXISTS ${escapeIdentifier(table)}`)
-      }
-    })()
-    return [...triggers, ...libraryTables]
+    const targets = db
+      .prepare<[], { kind: string; name: string }>(
+        `SELECT kind, name FROM (${TARGETS_SQL}) ORDER BY ord, name`
+      )
+      .all()
+    if (targets.length === 0) return []
+    const script = db.prepare<[], string>(REMOVE_SYNC_QUERY).pluck().all()
+    db.exec(script.join('\n'))
+    return targets.map((target) => target.name)
   } finally {
     db.close()
   }

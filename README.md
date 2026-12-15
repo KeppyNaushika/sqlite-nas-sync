@@ -246,7 +246,27 @@ const removed = removeSync('./local.sqlite')
 ```
 
 - 取り除くのは、このライブラリが作るトリガーと表だけです。アプリの表とその行には触りません。1つのトランザクションで行うので、途中で失敗したら何も変わりません。
-- このライブラリが使ったことのない DB（`_sync_state`、`_sync_meta`、`_sns_` で始まる表のどれも無い DB）では何もしません。`_changelog` などと同じ名前のアプリの表があっても触りません。
+- このライブラリが使ったことのない DB では何もしません。`_changelog` などと同じ名前のアプリの表があっても触りません。
+
+取り除く対象は次のとおりです。名前は大文字と小文字を区別して比べます。この表は公開の契約で、変えるときは CHANGELOG で知らせます。
+
+| 種類                                | 名前                                                                                                                                                  |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| トリガー                            | `_sns_` で始まるもの。以前のバージョンが作った `_changelog_after_insert_`、`_changelog_after_update_`、`_changelog_after_delete_` で始まるもの        |
+| 表                                  | `_sns_` で始まるもの、`_tombstone`、`_changelog`、`_changelog_prune`、`_sync_state`、`_sync_meta`。以前のバージョンが作った `_id_merge`、`_heartbeat` |
+| このライブラリが使ったことのある DB | `_sync_state`、`_sync_meta`、`_sns_` で始まる表のどれかがある DB                                                                                      |
+
+Node を使えない保守の手順では、`REMOVE_SYNC_QUERY` を使ってください。この `SELECT` 文は、上の規則で選んだ `DROP` 文を `BEGIN;` と `COMMIT;` で囲んで1行に1文ずつ返します。`removeSync` も同じ文で選びます。一覧を自分で持つと、ライブラリのバージョンが上がって名前が増えたときに取り残しが出ます。
+
+```typescript
+import { REMOVE_SYNC_QUERY } from 'sqlite-nas-sync'
+// この文字列をファイルに書き出し、保守の手順ではシェル変数 REMOVE_SYNC_QUERY に読み込んで使う
+```
+
+```sh
+sqlite3 local.sqlite "$REMOVE_SYNC_QUERY" | sqlite3 local.sqlite
+```
+
 - 動いている `SyncInstance` は取り除いたものを作り直すので、先に `close()` してください。
 - 取り除いた DB で、同じ `nasPath` に同じ `clientId` のまま `setupSync` し直すと、バックアップから戻した DB として警告が出ます。同期に戻すなら、別の `clientId` を使うか、別の `nasPath` で始めてください。
 

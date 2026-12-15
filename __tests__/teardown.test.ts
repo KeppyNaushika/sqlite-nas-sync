@@ -3,7 +3,8 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import Database from 'better-sqlite3'
-import { removeSync, setupSync } from '../src/index'
+import { execFileSync } from 'child_process'
+import { REMOVE_SYNC_QUERY, removeSync, setupSync } from '../src/index'
 
 /**
  * `removeSync` の検査。
@@ -162,5 +163,64 @@ describe('removeSync', () => {
       '_sync_state',
     ])
     expect(schemaObjects()).toEqual(appObjects)
+  })
+
+  describe('REMOVE_SYNC_QUERY', () => {
+    const statements = (): string[] => {
+      const db = new Database(dbPath, { readonly: true })
+      try {
+        return db.prepare<[], string>(REMOVE_SYNC_QUERY).pluck().all()
+      } finally {
+        db.close()
+      }
+    }
+
+    it('removeSync と同じものを、BEGIN と COMMIT で囲んだ DROP 文で返す', async () => {
+      await setUpAndSync()
+
+      const script = statements()
+
+      expect(script[0]).toBe('BEGIN;')
+      expect(script[script.length - 1]).toBe('COMMIT;')
+      const db = new Database(dbPath)
+      try {
+        db.exec(script.join('\n'))
+      } finally {
+        db.close()
+      }
+      expect(schemaObjects()).toEqual(appObjects)
+      expect(statements()).toEqual([])
+    })
+
+    it('このライブラリが使ったことのない DB では1行も返さない', () => {
+      const db = new Database(dbPath)
+      db.exec(`CREATE TABLE _changelog (id INTEGER PRIMARY KEY, note TEXT)`)
+      db.close()
+
+      expect(statements()).toEqual([])
+    })
+
+    const cli = (() => {
+      try {
+        execFileSync('sqlite3', ['-version'], { stdio: 'ignore' })
+        return true
+      } catch {
+        return false
+      }
+    })()
+
+    it.skipIf(!cli)(
+      'sqlite3 CLI で結果を同じ DB へ流すと取り除ける',
+      async () => {
+        await setUpAndSync()
+
+        const script = execFileSync('sqlite3', [dbPath, REMOVE_SYNC_QUERY], {
+          encoding: 'utf8',
+        })
+        execFileSync('sqlite3', [dbPath], { input: script })
+
+        expect(schemaObjects()).toEqual(appObjects)
+      }
+    )
   })
 })

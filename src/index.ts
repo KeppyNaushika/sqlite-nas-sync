@@ -346,7 +346,7 @@ export function setupSync(config: SyncConfig): SyncInstance {
 export { discoverTables } from './validator'
 
 // 公開API: 同期の仕組みを取り除く
-export { removeSync } from './teardown'
+export { REMOVE_SYNC_QUERY, removeSync } from './teardown'
 
 // 公開型のre-export
 export type {
