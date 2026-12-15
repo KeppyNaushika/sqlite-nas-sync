@@ -23,6 +23,7 @@
  *
  * @module tools/explore/self-test
  */
+import type { SyncWarning } from '../../src/types'
 import * as fs from 'fs'
 import * as path from 'path'
 import { ExploreConfig } from './config'
@@ -93,7 +94,7 @@ export async function runSelfTest(
    */
   const observe = async (path_: Transition[]): Promise<string> => {
     const world = createWorld(template, work, config)
-    const warnings: string[][] = []
+    const warnings: SyncWarning[][] = []
     try {
       for (const transition of path_) {
         warnings.push((await applyTransition(lib, world, transition)).warnings)

@@ -113,7 +113,10 @@ describe('表名の大文字と小文字', () => {
     const second = await a.sync.syncNow()
     // そろえたことだけを知らせ、仕掛けの欠けや表の見送りにはならない
     expect(second.warnings).toHaveLength(1)
-    expect(second.warnings[0]).toMatch(/^表名が Notes から notes に変わった/)
+    expect(second.warnings[0].code).toBe('tableRespelled')
+    expect(second.warnings[0].message).toMatch(
+      /^表名が Notes から notes に変わった/
+    )
     const internal = (
       a.db
         .prepare(
@@ -205,16 +208,22 @@ describe('表名の大文字と小文字', () => {
       const resultB = await b.sync.syncNow()
       expect(ids(b.db, 'notes')).toEqual([])
       expect(
-        resultB.warnings.filter((w) => w.startsWith('Skipped table notes:'))
+        resultB.warnings.filter(
+          (w) => w.code === 'tableSkipped' && w.detail?.table === 'notes'
+        )
       ).toHaveLength(1)
-      expect(resultB.warnings.join('\n')).toContain('_sns_rows_Notes')
+      expect(resultB.warnings.map((w) => w.message).join('\n')).toContain(
+        '_sns_rows_Notes'
+      )
 
       b.db.prepare(`INSERT INTO notes VALUES ('k9', 'y', ?)`).run(T)
       await b.sync.syncNow()
       const resultA = await a.sync.syncNow()
       expect(ids(a.db, 'Notes')).toEqual(['k1'])
       expect(
-        resultA.warnings.filter((w) => w.startsWith('Skipped table Notes:'))
+        resultA.warnings.filter(
+          (w) => w.code === 'tableSkipped' && w.detail?.table === 'Notes'
+        )
       ).toHaveLength(1)
     } finally {
       a.close()

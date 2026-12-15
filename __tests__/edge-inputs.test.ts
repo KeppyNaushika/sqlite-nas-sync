@@ -226,8 +226,8 @@ describe('設定の値が使えないとき', () => {
     const result = await performSync(db, config, TABLES)
 
     expect(
-      result.warnings.filter((warning) =>
-        warning.includes('changelogRetentionDays')
+      result.warnings.filter(
+        (warning) => warning.code === 'invalidRetentionDays'
       )
     ).toHaveLength(1)
 
@@ -236,9 +236,9 @@ describe('設定の値が使えないとき', () => {
       `UPDATE _changelog SET changedAt = '2020-01-01T00:00:00.000Z'`
     ).run()
     const after = await performSync(db, config, TABLES)
-    expect(
-      after.warnings.some((w) => w.includes('changelogRetentionDays'))
-    ).toBe(true)
+    expect(after.warnings.some((w) => w.code === 'invalidRetentionDays')).toBe(
+      true
+    )
     const remaining = db
       .prepare(`SELECT COUNT(*) AS n FROM _changelog WHERE changedAt < '2021'`)
       .get() as { n: number }
@@ -255,8 +255,8 @@ describe('設定の値が使えないとき', () => {
       TABLES
     )
     expect(
-      result.warnings.filter((warning) =>
-        warning.includes('changelogRetentionDays')
+      result.warnings.filter(
+        (warning) => warning.code === 'invalidRetentionDays'
       )
     ).toEqual([])
     db.close()

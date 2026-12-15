@@ -66,6 +66,8 @@ import {
 import { SqlValue } from './versions'
 import { hasTextAffinity, keyMatchSql } from './key-lookup'
 import { UnrecordedTable, findUnrecordedChanges } from './unrecorded'
+import { SyncWarning } from '../types'
+import { warning } from '../warnings'
 
 /** {@link migrateToRows} の設定。 */
 interface RowsMigrationOptions {
@@ -116,7 +118,7 @@ interface RowsMigrationResult {
   /** 表ごとの内訳 */
   tables: RowsMigrationTableReport[]
   /** 利用者へ知らせること */
-  warnings: string[]
+  warnings: SyncWarning[]
 }
 
 /**
@@ -202,8 +204,12 @@ export function migrateToRows(
       if (previous !== null) {
         respelled = true
         result.warnings.push(
-          `表名が ${previous} から ${spec.name} に変わったので、同期の内部テーブルの表名をそろえた。` +
-            `大文字と小文字が違うクライアントからは、この表を取り込まない`
+          warning(
+            'tableRespelled',
+            `表名が ${previous} から ${spec.name} に変わったので、同期の内部テーブルの表名をそろえた。` +
+              `大文字と小文字が違うクライアントからは、この表を取り込まない`,
+            { table: spec.name, previous }
+          )
         )
       }
     }
@@ -1104,9 +1110,13 @@ function reconcileColumns(
       )
     } else if (column.notnull === 1) {
       result.warnings.push(
-        `同期する表 ${spec.name} に増えた列 ${column.name} は NOT NULL だが既定値が定数でない。` +
-          ` いまはユーザーテーブルに入っていないバージョンが無いので続けた。` +
-          `そのようなバージョンがあると列を足すときに取り付けが止まるので、定数の既定値を付けることを勧める`
+        warning(
+          'addedColumnDefault',
+          `同期する表 ${spec.name} に増えた列 ${column.name} は NOT NULL だが既定値が定数でない。` +
+            ` いまはユーザーテーブルに入っていないバージョンが無いので続けた。` +
+            `そのようなバージョンがあると列を足すときに取り付けが止まるので、定数の既定値を付けることを勧める`,
+          { table: spec.name, column: column.name }
+        )
       )
     }
   }

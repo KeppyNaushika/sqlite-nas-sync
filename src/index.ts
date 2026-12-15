@@ -47,6 +47,7 @@ import {
   SyncStatus,
   SyncEvent,
   SyncEventCallback,
+  SyncWarning,
   DEFAULTS,
 } from './types'
 import { discoverTables, validateDatabase } from './validator'
@@ -54,18 +55,19 @@ import { computeSchemaHash, readSchemaVersion } from './setup/schema-version'
 import { setupRowsLedgers } from './setup/rows-ledgers'
 import { checkRowsPreconditions } from './setup/rows-preflight'
 import { migrateToRows } from './rows/migrate'
-import { newInstanceId } from './rows/meta'
+import { SNS_META_KEYS, newInstanceId, writeSnsMeta } from './rows/meta'
 import { clearRebuildingFlag } from './rows/restore-detect'
 import { createRebuildState } from './rows/rebuild'
 import { RowsSyncRuntime, performSync } from './sync'
 import { createIdleMemory } from './sync/idle'
 import { createSyncWorker } from './worker-host'
+import { warning } from './warnings'
 
 /** {@link prepareDatabase} の結果。 */
 interface PreparedDatabase {
   tables: ReturnType<typeof discoverTables>
   /** 最初の同期の `warnings` に載せる警告 */
-  setupWarnings: string[]
+  setupWarnings: SyncWarning[]
   instanceId: string
   resolvedConfig: SyncConfig
 }
@@ -126,7 +128,10 @@ function prepareDatabase(
   // アプリの書き込みは1つも事実にならないのに、警告も例外も出ない
   if (clearRebuildingFlag(db)) {
     setupWarnings.push(
-      '_sns_rebuilding に行が残っていたので消した（前回の同期がユーザーテーブルへの反映の途中で止まった可能性がある）'
+      warning(
+        'rebuildFlagLeft',
+        '_sns_rebuilding に行が残っていたので消した（前回の同期がユーザーテーブルへの反映の途中で止まった可能性がある）'
+      )
     )
   }
 
@@ -145,6 +150,15 @@ function prepareDatabase(
   // 表に触らない帳簿（`_sync_state` / `_changelog_prune` / `_sync_meta`）。
   // 移行が `_sync_state` を空にすることがあるので、そのあとで作る
   setupRowsLedgers(db)
+
+  // 人が見分けるための名前を NAS 上のコピーに載せる（`clientIdConflict` の相手の名前になる）
+  if (config.clientLabel === undefined) {
+    db.prepare(`DELETE FROM _sync_meta WHERE key = ?`).run(
+      SNS_META_KEYS.clientLabel
+    )
+  } else {
+    writeSnsMeta(db, SNS_META_KEYS.clientLabel, config.clientLabel)
+  }
 
   // `migrateToRows` が書いた `<アプリの版>;sns-format=rows1` をそのまま持ち回る
   const resolvedSchemaVersion = readSchemaVersion(db) ?? appSchemaVersion
@@ -415,6 +429,8 @@ export type {
   SyncConfig,
   SyncInstance,
   SyncResult,
+  SyncWarning,
+  SyncWarningCode,
   SyncTransfers,
   SkippedRemote,
   RecordFold,

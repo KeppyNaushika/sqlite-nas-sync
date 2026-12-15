@@ -230,6 +230,24 @@ describe('写しの取り合い', () => {
     expect(report.taken).toBe(true)
     expect(report.copyInstanceId).toBe('iid-other')
     expect(report.message).toContain('同期を止めた')
+    expect(report.label).toBeNull()
+    expect(report.copyLabel).toBeNull()
+  })
+
+  it('両方に clientLabel があれば、どちらの名前も知らせる', async () => {
+    const mine = openLocal(join(workDir, 'local.sqlite'), 'iid-1')
+    writeSnsMeta(mine, SNS_META_KEYS.clientLabel, '職員室の PC')
+    await publish(mine)
+    const other = openLocal(join(workDir, 'other.sqlite'), 'iid-other')
+    writeSnsMeta(other, SNS_META_KEYS.clientLabel, '教室の PC')
+    await copyToNas(other, nasPath, CLIENT, ['notes'])
+
+    const report = await checkCopyOwnership(mine, location())
+    expect(report.taken).toBe(true)
+    expect(report.label).toBe('職員室の PC')
+    expect(report.copyLabel).toBe('教室の PC')
+    expect(report.message).toContain('職員室の PC')
+    expect(report.message).toContain('教室の PC')
   })
 
   it('写しがまだ無ければ何も言わない（初回起動）', async () => {

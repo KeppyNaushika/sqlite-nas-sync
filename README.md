@@ -27,7 +27,7 @@ const sync = setupSync({
 
 // 手動で1回同期する
 const result = await sync.syncNow()
-for (const warning of result.warnings) console.warn(warning)
+for (const warning of result.warnings) console.warn(warning.message)
 
 // 定期同期を始める。既定の間隔は30秒
 sync.start()
@@ -92,7 +92,7 @@ sync.stop()
 
 この理由でユーザーテーブルに入らなくなった子行は `SyncResult.parentDeleted` に、再び入った子行は `SyncResult.parentReturned` に、その内容と原因の親行とともに出ます。孫行の原因には、削除された大元の行が入ります。どちらも前回の同期からの変化だけを出すので、同じ子行が他のクライアントから再び届いても、入らないままであればもう一度は出ません。
 
-親行がまだ届いていないだけの子行も、ユーザーテーブルには入りません。こちらは `Unplaceable` の警告が `SyncResult.warnings` に出ます。親行が届けば、次の同期でユーザーテーブルに入ります。
+親行がまだ届いていないだけの子行も、ユーザーテーブルには入りません。こちらは種別 `unplaceable` の警告が `SyncResult.warnings` に出ます。親行が届けば、次の同期でユーザーテーブルに入ります。
 
 ### 保証しないこと
 
@@ -110,7 +110,7 @@ sync.stop()
 4. **時刻列には ISO-8601 の文字列を書いてください。** 書き込むたびに時刻列を現在時刻にします。並行な変更は時刻列の値で決まり、削除は削除を実行した時刻で比べるので、時刻列はそれと比べられる形でなければなりません ([保証すること](#削除した行は古い編集では戻らない))。`2026-01-01T00:00:00.000Z` や `2026-01-01T00:00:00.000+00:00` のほか、日付と時刻をスペースで区切った `2026-01-01 00:00:01` や、日付だけの `2026-06-01` も使えます。Prisma の `@prisma/adapter-better-sqlite3` が既定で書く形はそのまま使えますが、`timestampFormat: "unixepoch-ms"` を指定すると数値になるので使えません。数値、ISO-8601 でない文字列、BLOB、NULL は使えません。`setupSync` は時刻列にそれらの値がある行を見つけると例外を投げ、導入したあとにそれらの値を書く `INSERT` と `UPDATE` は失敗します。現在より1年以上先の時刻がある場合は警告が出ます。
 5. 列名を `_sns_` で始めないでください。ライブラリが使う接頭辞なので、例外になります。`_` で始まるテーブルは同期の対象になりません。
 6. 同期するテーブルの `CREATE TABLE` 文とインデックスの定義に、決定的でない関数を書かないでください。`random()`、`randomblob()`、引数に `'now'` を含む `datetime()` などが当たります。`CHECK` 制約、式インデックス、部分インデックスの `WHERE` に加えて、列の `DEFAULT` の式も対象です。`DEFAULT CURRENT_TIMESTAMP` は関数呼び出しではないので使えます。アプリケーションが独自に登録した関数と照合順序も使えません。照合順序は `BINARY`、`NOCASE`、`RTRIM` だけが使えます。どれも例外になります。
-7. すべてのクライアントで同じスキーマと同じ設定を使ってください。スキーマのバージョンが違うクライアントどうしは互いを同期しません。そのクライアントは `SyncResult.skippedRemotes` に出ます。テーブル名の大文字と小文字もすべてのクライアントで揃えてください。違うクライアントどうしは、`schemaVersion` を指定していても、そのテーブルを互いに取り込まず、`Skipped table` で始まる警告を出します。テーブル名の大文字と小文字だけを変えてテーブルを作り直したときは、次の `setupSync` が内部テーブルの名前を新しい名前に揃え、警告を出します。`excludeTables`、`tableOptions`、`primaryKey` もすべてのクライアントで揃えてください。
+7. すべてのクライアントで同じスキーマと同じ設定を使ってください。スキーマのバージョンが違うクライアントどうしは互いを同期しません。そのクライアントは `SyncResult.skippedRemotes` に出ます。テーブル名の大文字と小文字もすべてのクライアントで揃えてください。違うクライアントどうしは、`schemaVersion` を指定していても、そのテーブルを互いに取り込まず、警告 `tableSkipped` を出します。テーブル名の大文字と小文字だけを変えてテーブルを作り直したときは、次の `setupSync` が内部テーブルの名前を新しい名前に揃え、警告を出します。`excludeTables`、`tableOptions`、`primaryKey` もすべてのクライアントで揃えてください。
 8. 同期するテーブルどうしの外部キーを循環させないでください。自分自身を参照する外部キーは使えます。循環していると、同期のたびに失敗します。
 9. 同期するテーブルを親とする外部キーは、親の主キーを参照してください。主キー以外の `UNIQUE` 列を参照すると、子行の親行が削除されたのか、まだ届いていないのかを区別できず、宣言された `ON DELETE` に従えません。子が同期しないテーブルでも同じで、どちらも例外になります。`REFERENCES parent` のように列を書かない外部キーは親の主キーを参照するので使えます。
 10. 同期を始める前に、親行のない子行をなくしてください。`setupSync` は `PRAGMA foreign_key_check` を実行し、親行のない子行があるとテーブルごとに件数と親のテーブルを警告します。そのままでは、その子行は同期を始めた時点でユーザーテーブルから外れます。外部キーを有効にせずに書いてきた DB ではよく見つかるので、導入前に `PRAGMA foreign_key_check` で確かめてください。
@@ -190,6 +190,7 @@ Prisma の `@id` は `NOT NULL` を宣言するので、[利用者が守るこ�
 | `primaryKey`             | `string`                                                   | `'id'`         | 主キーの列名。すべてのテーブルで共通                                                                                                                                                     |
 | `intervalMs`             | `number`                                                   | `30000`        | `start()` で始める定期同期の間隔。単位はミリ秒                                                                                                                                           |
 | `changelogRetentionDays` | `number`                                                   | `7`            | 他のクライアントが差分を読むための変更の記録を保持する日数。これより古い記録は消す。記録を読み損ねたクライアントは相手のすべての行を読み直す。使えない値のときは既定値に戻し、警告を出す |
+| `clientLabel`            | `string`                                                   | なし           | 人が見分けるためのクライアントの名前。NAS 上のコピーに載り、同じ `clientId` を使う別のクライアントを検出したときの警告 `clientIdConflict` に、自分と相手の名前として入る                 |
 | `schemaVersion`          | `string`                                                   | 自動で計算     | スキーマのバージョン。値が違うクライアントどうしは同期しない。省略するとテーブルの構造から計算する                                                                                       |
 | `suppressIdleSync`       | `boolean`                                                  | `true`         | 変わっていないファイルの転送を省く                                                                                                                                                       |
 | `onAfterSync`            | `(localDb: Database.Database, result: SyncResult) => void` | なし           | 同期が終わったあとに呼ばれる。`localDb` はライブラリが開いている接続                                                                                                                     |
@@ -303,7 +304,7 @@ sqlite3 local.sqlite "$REMOVE_SYNC_QUERY" | sqlite3 local.sqlite
 | `restores`          | `RecordFold[]`          | この回に統合が解けてユーザーテーブルに入った行                                                                                     |
 | `parentDeleted`     | `ParentDeletedRecord[]` | この回に、親行が削除されているためにユーザーテーブルに入らなくなった子行                                                           |
 | `parentReturned`    | `ParentDeletedRecord[]` | この回に、親行が書き直されたので再びユーザーテーブルに入った子行                                                                   |
-| `warnings`          | `string[]`              | 警告。下の一覧を参照                                                                                                               |
+| `warnings`          | `SyncWarning[]`         | 警告。下の一覧を参照                                                                                                               |
 | `skippedRemotes`    | `SkippedRemote[]`       | スキーマのバージョンが違うため同期しなかったクライアント                                                                           |
 | `hadChangelogGap`   | `boolean`               | 変更の記録だけでは足りず、相手のすべての行を読み直したクライアントがあったか。初めて同期する相手がいたときも `true` になる         |
 | `transfers`         | `SyncTransfers`         | この回に実際に転送したファイルの回数と量                                                                                           |
@@ -338,14 +339,32 @@ sqlite3 local.sqlite "$REMOVE_SYNC_QUERY" | sqlite3 local.sqlite
 
 警告は、アプリケーションの利用者に見える場所へ出してください。
 
-- `Unplaceable <テーブル>:<主キー>: <理由>`: その行は `NOT NULL`、`CHECK`、親行がまだ届いていないことなどの理由でユーザーテーブルに入りませんでした。変更は保持しているので、原因がなくなれば次の同期でユーザーテーブルに入ります。親行が削除されているために入らない子行は、この警告ではなく `parentDeleted` に出ます。
-- `Rebuild deferred: …`: 同期の途中でアプリケーションが書き込んだので、ユーザーテーブルへの反映を見送りました。次の同期で反映します。
-- `Rebuild failed: …`: 外部キーの違反が残るため、そのテーブルへの反映をやめました。
-- `Skipped remote <clientId>: …`、`Skipped table <テーブル>: …`、`Failed to open remote database: …`、`Sync failed for client <clientId>: …`: その相手、またはそのテーブルを今回は同期できませんでした。
-- NAS 上の自分のコピーについての警告: ローカルの DB がバックアップから戻された形跡や、同じ `clientId` を使う別のクライアントを検出したときに出ます。同じ `clientId` を検出したときは、その回の同期を止めます。
-- `setupSync` で見つかった警告: 親行のない子行、現在より大きく先の時刻などです ([利用者が守ること](#利用者が守ること))。
-- `表 <テーブル> はトリガーが無かったので、その間の変更を記録した…`、`表 <テーブル> はトリガーが無かったが、…記録しなかった…`: テーブルを作り直している間の変更を記録した、または記録しなかったことを知らせます ([制限事項](#制限事項) の 10)。
-- `changelogRetentionDays: … is not a usable number of days …`: 設定値が使えないので既定値に戻しました。
+`SyncWarning` は `{ code: SyncWarningCode; message: string; detail?: Record<string, unknown> }` です。警告を見分けるときは `code` を使ってください。`code` と `detail` の形は公開の契約で、変えるときは CHANGELOG で知らせます。`message` は人が読むための文で、版によって変わることがあります。
+
+| `code`                      | 出るとき                                                                                                                                                                                                                    | `detail`                                                     |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `orphanRows`                | `setupSync` が、親行のない子行を見つけた。同期するテーブルの子行は、同期を始めるとユーザーテーブルに入らなくなる ([利用者が守ること](#利用者が守ること))                                                                    | `{ table?, count, parents?, synced, otherTables? }`          |
+| `futureTimestamp`           | `setupSync` が、時刻列に現在より大きく先の時刻を見つけた                                                                                                                                                                    | `{ table, column, value }`                                   |
+| `addedColumnDefault`        | `setupSync`: テーブルに増えた列が `NOT NULL` で、既定値が定数でない                                                                                                                                                         | `{ table, column }`                                          |
+| `tableRespelled`            | `setupSync`: テーブル名の大文字と小文字だけが変わったので、内部テーブルの名前をそろえた                                                                                                                                     | `{ table, previous }`                                        |
+| `rebuildFlagLeft`           | 前回の同期がユーザーテーブルへの反映の途中で止まった印が残っていたので消した                                                                                                                                                | なし                                                         |
+| `unrecordedChangesRecorded` | `setupSync`: トリガーが無かったテーブルで、その間の変更を記録した ([制限事項](#制限事項) の 10)                                                                                                                             | `{ table, changed, deleted }`                                |
+| `unrecordedChangesSkipped`  | `setupSync`: トリガーが無かったテーブルで、取り込んだ変更をまだ反映していないので、その間の変更を記録しなかった ([制限事項](#制限事項) の 10)                                                                               | `{ tables, reason, pendingTables? }`                         |
+| `invalidRetentionDays`      | `changelogRetentionDays` が使えない値なので既定値に戻した                                                                                                                                                                   | `{ configured, used }`                                       |
+| `restoredFromBackup`        | ローカルの DB がバックアップから戻された形跡がある                                                                                                                                                                          | `{ kind, local, copy }`                                      |
+| `copyUnreadable`            | NAS 上の自分のコピーを読めず、バックアップから戻されたかを確かめられなかった                                                                                                                                                | `{ path }`                                                   |
+| `machineryMissing`          | 同期の仕組み (内部テーブルの行とトリガー) が欠けている                                                                                                                                                                      | `{ count, example }`                                         |
+| `machineryRepaired`         | 欠けていた同期の仕組みを作り直した                                                                                                                                                                                          | なし                                                         |
+| `clientIdConflict`          | 同じ `clientId` を使う別のクライアントがある。この警告が出た回は同期を途中で止める。`label` と `copyLabel` は `clientLabel` の値で、設定していなければ `null`                                                               | `{ clientId, instanceId, copyInstanceId, label, copyLabel }` |
+| `remoteUnreadable`          | 他のクライアントのコピーを開けなかった                                                                                                                                                                                      | `{ clientId }`                                               |
+| `remoteSchemaMismatch`      | スキーマのバージョンが違うので同期しなかった。`skippedRemotes` にも載る                                                                                                                                                     | `{ clientId, localVersion, remoteVersion }`                  |
+| `remoteSkipped`             | そのクライアントを今回は同期できなかった                                                                                                                                                                                    | `{ clientId, reason }`                                       |
+| `tableSkipped`              | そのテーブルを今回は同期できなかった                                                                                                                                                                                        | `{ clientId, table, reason }`                                |
+| `remoteSyncFailed`          | そのクライアントからの取り込みが失敗した。次の同期で読み直す                                                                                                                                                                | `{ clientId, error }`                                        |
+| `rebuildDeferred`           | 同期の途中でアプリケーションが書き込んだので、ユーザーテーブルへの反映を見送った。次の同期で反映する                                                                                                                        | `{ reason, skips }`                                          |
+| `rebuildFailed`             | 外部キーの違反が残るので、そのテーブルへの反映をやめた                                                                                                                                                                      | `{ reason }`                                                 |
+| `unplaceable`               | その行は `NOT NULL`、`CHECK`、親行がまだ届いていないことなどの理由でユーザーテーブルに入らなかった。変更は保持しているので、原因がなくなれば次の同期で入る。親行が削除されているために入らない子行は `parentDeleted` に出る | `{ table, id, reason }`                                      |
+| `changelogPruneBlocked`     | 変更の記録に時刻として読めない `changedAt` があり、それより先の古い記録を消せない                                                                                                                                           | `{ id, changedAt, blocked }`                                 |
 
 ### `SyncStatus`
 
@@ -394,7 +413,7 @@ sync.on('sync:error', (error) => {
 7. 同期しないテーブルが同期するテーブルを外部キーで参照している場合、親行がユーザーテーブルから外れると、その子行も `ON DELETE` に従って変更されます。`CASCADE`、`RESTRICT`、`NO ACTION` では削除されます。同期しないテーブルの子行は変更を保持していないので、親行が戻っても戻りません。この子行は `SyncResult.parentDeleted` には出ません。
 8. 他のクライアントの削除を取り込んでから、それがユーザーテーブルに反映されるまでの間に、アプリケーションがその行の一部の列だけを `UPDATE` すると、行が戻ることがあります。戻った行の、`UPDATE` で書かなかった列には、そのクライアントのユーザーテーブルに残っていた値が入り、その内容がすべてのクライアントへ伝わります。
 9. NAS 上のコピーには、他のクライアントが読む内部テーブルだけが入ります。ユーザーテーブルは入らないので、NAS 上のコピーは DB のバックアップの代わりになりません。バックアップは別に取ってください。WAL モードの DB を `copyFile` でコピーすると、`-wal` ファイルの内容が含まれず、最近の書き込みが失われます。better-sqlite3 の `backup()` を使ってください。
-10. 同期するテーブルの列は、`ALTER TABLE … DROP COLUMN` では削除できません。変更を記録するトリガーがすべての列を参照しているので、SQLite が `error in trigger … after drop column` で拒みます。トリガーが参照する列は SQLite の仕様で削除できないので、ライブラリの側では直せません。列を削除するときは、削除後の形のテーブルを別の名前で作り、行をコピーし、元のテーブルを `DROP TABLE` してから新しいテーブルの名前を元に戻してください。トリガーは元のテーブルと一緒に削除され、次の `setupSync` が新しい形で作り直します。作り直している間にそのテーブルの行を変えても構いません。トリガーが無いので変更はその場では記録されませんが、次の `setupSync` が、最後に反映したときの内容と比べて変更として記録し、他のクライアントへ伝えます。消した行は、記録した時刻に消したものとして比べます。ただし、他のクライアントから取り込んだ変更をまだユーザーテーブルに反映していないテーブルと、その子のテーブルでは記録せず、警告を出します。その場合、作り直している間の変更は次の同期で戻ります。表を作り直す前に `syncNow()` を呼び、`Rebuild deferred` も `Rebuild failed` も出ないことを確かめてから `close()` すれば、この場合には当たりません。列の追加と `RENAME COLUMN` は、そのまま使えます。
+10. 同期するテーブルの列は、`ALTER TABLE … DROP COLUMN` では削除できません。変更を記録するトリガーがすべての列を参照しているので、SQLite が `error in trigger … after drop column` で拒みます。トリガーが参照する列は SQLite の仕様で削除できないので、ライブラリの側では直せません。列を削除するときは、削除後の形のテーブルを別の名前で作り、行をコピーし、元のテーブルを `DROP TABLE` してから新しいテーブルの名前を元に戻してください。トリガーは元のテーブルと一緒に削除され、次の `setupSync` が新しい形で作り直します。作り直している間にそのテーブルの行を変えても構いません。トリガーが無いので変更はその場では記録されませんが、次の `setupSync` が、最後に反映したときの内容と比べて変更として記録し、他のクライアントへ伝えます。消した行は、記録した時刻に消したものとして比べます。ただし、他のクライアントから取り込んだ変更をまだユーザーテーブルに反映していないテーブルと、その子のテーブルでは記録せず、警告を出します。その場合、作り直している間の変更は次の同期で戻ります。表を作り直す前に `syncNow()` を呼び、警告 `rebuildDeferred` も `rebuildFailed` も出ないことを確かめてから `close()` すれば、この場合には当たりません。列の追加と `RENAME COLUMN` は、そのまま使えます。
 11. 同期の間、`syncNow` を呼んだスレッドが止まることがあります。他のクライアントのコピーを手元の一時フォルダへ写す処理、その整合性の検査、ユーザーテーブルへの反映の計算は止めません。写しは `fs.promises.copyFile` で、検査と計算はワーカースレッドで行います。自分のコピーを作る処理も約 10 ms ごとに区切ってイベントループへ戻ります。止めるのは、取り込み（キーごとに行と削除の版を比べる）と、ユーザーテーブルへの反映の書き込みです。取り込みも約 10 ms ごとに区切ってイベントループへ戻ります。反映は変わった行だけを書くので、続けて止まる時間は変わった行の数に比例します。Intel N100 の Windows で、9,000 行の表に相手 8 台の場合、続けて止まった時間の最長は、1 行ずつ書かれたあとの同期で約 40 ms、フルマージで約 43 ms でした。多くの行が一度に変わると、反映の間は止まります。Electron の主プロセスから呼ぶと、その間は画面が応答しません。DB の `journal_mode` を WAL から変えると、自分のコピーを作る処理も区切らずに続けます。
 12. 1つのクライアントが書き込むと、動いているすべてのクライアントが NAS とのあいだでコピーを転送します。変更を取り込んだクライアントは、それを他のクライアントへ伝えるために自分のコピーを上げ直し、他のクライアントはそれを読みます。1つのクライアントが書き続ける間は、動いているクライアントがそれぞれ同期のたびに、自分のコピーを1回上げ、他のクライアントのコピーを全部読みます。書くのをやめると、次の同期でコピーを上げなくなり、その次から転送しなくなります。
 13. 以前のバージョンから上げたときは、最初の `setupSync` で DB を移行します。移行した DB は、以前のバージョンでは開けないことがあります。0.20.0 から上げる場合は、移行後の DB を 0.20.0 で開き直せません。詳しくは [CHANGELOG.md](CHANGELOG.md) を読んでください。
@@ -415,7 +434,7 @@ const sync = setupSync({
 
 sync.on('sync:complete', (data) => {
   const result = data as SyncResult
-  for (const warning of result.warnings) console.warn(warning)
+  for (const warning of result.warnings) console.warn(warning.message)
   for (const fold of result.folds) {
     console.log(
       `${fold.tableName}: ${fold.losingId} は ${fold.winningId} と統合されました`

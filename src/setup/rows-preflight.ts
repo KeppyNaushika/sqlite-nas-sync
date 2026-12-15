@@ -24,7 +24,8 @@ import { parseCreateIndex } from '../rows/index-parse'
 import { VERSION_COLUMNS, tableOfRowsTable } from '../rows/schema'
 import { assertDeterministicSql } from '../rows/sql-functions'
 import { isIsoTimeSql } from '../rows/triggers'
-import { DEFAULTS } from '../types'
+import { DEFAULTS, SyncWarning } from '../types'
+import { warning } from '../warnings'
 
 /** 検査する表1つ分の指定。 */
 interface RowsPreflightTable {
@@ -50,7 +51,7 @@ interface RowsPreflightOptions {
 /** {@link checkRowsPreconditions} の結果。例外にならなかった気がかりを載せる。 */
 interface RowsPreflightResult {
   /** 利用者へ知らせる警告（空なら気がかり無し） */
-  warnings: string[]
+  warnings: SyncWarning[]
 }
 
 /** 1年ぶん。これより先の時刻は「時計が進んでいる」と見て警告する。 */
@@ -67,7 +68,7 @@ export function checkRowsPreconditions(
   tables: RowsPreflightTable[],
   options: RowsPreflightOptions = {}
 ): RowsPreflightResult {
-  const warnings: string[] = []
+  const warnings: SyncWarning[] = []
   // 内部テーブルは移行が書き換えるので、ほかの検査より先に見る
   assertInternalTablesAreOurs(db)
   const custom = readCustomRegistrations(db)
@@ -407,7 +408,7 @@ function checkTimestampColumn(
   db: Database.Database,
   table: RowsPreflightTable,
   options: RowsPreflightOptions
-): string[] {
+): SyncWarning[] {
   const wanted = table.timestampColumn ?? DEFAULTS.timestampColumn
   const info = db.pragma(`table_xinfo(${escapeIdentifier(table.name)})`) as {
     name: string
@@ -440,7 +441,7 @@ function checkTimestampColumn(
     )
   }
 
-  const warnings: string[] = []
+  const warnings: SyncWarning[] = []
   const now = options.now?.() ?? Date.now()
   const tolerance = options.futureToleranceMs ?? DEFAULT_FUTURE_TOLERANCE_MS
   // julianday のエポックは 1970-01-01T00:00:00Z が 2440587.5
@@ -453,10 +454,14 @@ function checkTimestampColumn(
     .get(limit) as { value: unknown } | undefined
   if (future !== undefined) {
     warnings.push(
-      `同期する表 ${table.name} の時刻列 ${column} に大きく未来の値がある` +
-        `（${String(future.value)}）。` +
-        `同期は、その行へのあとの変更の時刻をこの値より小さくしない（単調化）ので、` +
-        `その行への変更の勝ち負けは、時刻列の値ではなくほぼ書き込んだ順で決まる`
+      warning(
+        'futureTimestamp',
+        `同期する表 ${table.name} の時刻列 ${column} に大きく未来の値がある` +
+          `（${String(future.value)}）。` +
+          `同期は、その行へのあとの変更の時刻をこの値より小さくしない（単調化）ので、` +
+          `その行への変更の勝ち負けは、時刻列の値ではなくほぼ書き込んだ順で決まる`,
+        { table: table.name, column, value: future.value }
+      )
     )
   }
   return warnings
@@ -588,7 +593,7 @@ interface MissingParentSummary {
 function checkForeignKeys(
   db: Database.Database,
   tables: RowsPreflightTable[]
-): string[] {
+): SyncWarning[] {
   const violations = db.pragma('foreign_key_check') as {
     table: string
     rowid: number | null
@@ -627,6 +632,7 @@ function checkForeignKeys(
   return [
     ...describeMissingParents(
       inTargets,
+      true,
       (table, count, parents) =>
         `同期する表 ${table} に、親のいない行が ${count} 件ある（親は ${parents}）。` +
         `この状態で同期を始めると、その行はユーザーテーブルから外れる（バージョンは残る）`,
@@ -636,6 +642,7 @@ function checkForeignKeys(
     ),
     ...describeMissingParents(
       elsewhere,
+      false,
       (table, count, parents) =>
         `同期しない表 ${table} に、親のいない行が ${count} 件ある（親は ${parents}）。` +
         `同期は触らないが、DB がもともと壊れている印なので、あわせて直すこと`,
@@ -652,9 +659,10 @@ function checkForeignKeys(
  */
 function describeMissingParents(
   summaries: Map<string, MissingParentSummary>,
+  synced: boolean,
   describe: (table: string, count: number, parents: string) => string,
   describeRest: (count: number, tableCount: number) => string
-): string[] {
+): SyncWarning[] {
   if (summaries.size === 0) return []
   // 件数の多い順、同数なら名前順。並びが入力の順に揺れないようにする
   const ordered = [...summaries].sort(
@@ -663,12 +671,27 @@ function describeMissingParents(
   const warnings = ordered
     .slice(0, FOREIGN_KEY_TABLE_LIMIT)
     .map(([table, summary]) =>
-      describe(table, summary.count, describeParents(summary.parents))
+      warning(
+        'orphanRows',
+        describe(table, summary.count, describeParents(summary.parents)),
+        {
+          table,
+          count: summary.count,
+          parents: Object.fromEntries(summary.parents),
+          synced,
+        }
+      )
     )
   const rest = ordered.slice(FOREIGN_KEY_TABLE_LIMIT)
   if (rest.length > 0) {
     const count = rest.reduce((total, [, summary]) => total + summary.count, 0)
-    warnings.push(describeRest(count, rest.length))
+    warnings.push(
+      warning('orphanRows', describeRest(count, rest.length), {
+        count,
+        synced,
+        otherTables: rest.length,
+      })
+    )
   }
   return warnings
 }

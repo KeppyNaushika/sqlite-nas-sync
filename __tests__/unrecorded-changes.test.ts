@@ -536,7 +536,11 @@ describe('記録できなかった変更（付則5）', () => {
       { id: 'c2' },
     ])
     expect(
-      result.first.warnings.some((warning) => warning.includes('表 p'))
+      result.first.warnings.some(
+        (warning) =>
+          warning.code === 'unrecordedChangesSkipped' &&
+          (warning.detail?.pendingTables as string[]).includes('p')
+      )
     ).toBe(true)
     await a.close()
     await b.close()

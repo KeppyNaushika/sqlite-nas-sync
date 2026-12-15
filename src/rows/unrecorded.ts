@@ -31,6 +31,8 @@ import {
 } from './schema'
 import { rowsTriggerNames } from './triggers'
 import { SqlValue, ValueOrdering } from './versions'
+import { SyncWarning } from '../types'
+import { warning } from '../warnings'
 
 /** 表1つ分の、記録できなかった変更。 */
 export interface UnrecordedTable {
@@ -50,7 +52,7 @@ export interface UnrecordedTable {
 export interface UnrecordedReport {
   /** トリガーが無かったか、列の形が変わった表 */
   tables: Map<string, UnrecordedTable>
-  warnings: string[]
+  warnings: SyncWarning[]
 }
 
 /**
@@ -94,7 +96,11 @@ export function findUnrecordedChanges(
         report.tables.set(name, notCompared(name))
       }
       report.warnings.push(
-        `表 ${candidates.join(', ')} はトリガーが無かったが、最後に反映したときのスキーマを読めないので、その間の変更を記録しなかった: ${String(error)}`
+        warning(
+          'unrecordedChangesSkipped',
+          `表 ${candidates.join(', ')} はトリガーが無かったが、最後に反映したときのスキーマを読めないので、その間の変更を記録しなかった: ${String(error)}`,
+          { tables: candidates, reason: 'schemaUnreadable' }
+        )
       )
       return report
     }
@@ -111,7 +117,11 @@ export function findUnrecordedChanges(
       }
       report.tables.set(name, notCompared(name))
       report.warnings.push(
-        `表 ${name} はトリガーが無かったが、表 ${blocked.join(', ')} に反映していない取り込みがあるので、トリガーの無かった間の変更を記録しなかった。その間の変更は戻ることがある`
+        warning(
+          'unrecordedChangesSkipped',
+          `表 ${name} はトリガーが無かったが、表 ${blocked.join(', ')} に反映していない取り込みがあるので、トリガーの無かった間の変更を記録しなかった。その間の変更は戻ることがある`,
+          { tables: [name], reason: 'pendingImport', pendingTables: blocked }
+        )
       )
     }
     if (eligible.length === 0) return report
@@ -129,7 +139,15 @@ export function findUnrecordedChanges(
         report.tables.set(name, table)
         if (table.changed.size > 0 || table.deleted.length > 0) {
           report.warnings.push(
-            `表 ${name} はトリガーが無かったので、その間の変更を記録した（内容が変わった行と増えた行 ${table.changed.size} 行、消えた行 ${table.deleted.length} 行）`
+            warning(
+              'unrecordedChangesRecorded',
+              `表 ${name} はトリガーが無かったので、その間の変更を記録した（内容が変わった行と増えた行 ${table.changed.size} 行、消えた行 ${table.deleted.length} 行）`,
+              {
+                table: name,
+                changed: table.changed.size,
+                deleted: table.deleted.length,
+              }
+            )
           )
         }
       }

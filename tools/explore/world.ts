@@ -68,7 +68,12 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import Database from 'better-sqlite3'
-import type { SyncConfig, SyncResult, TableConfig } from '../../src/types'
+import type {
+  SyncConfig,
+  SyncResult,
+  SyncWarning,
+  TableConfig,
+} from '../../src/types'
 import { ExploreConfig, TABLE_SETS, idleSuppressionActive } from './config'
 import {
   checkAfterRebuildCommit,
@@ -681,7 +686,10 @@ function applyUnrecorded(
  * 遷移の結果。`warnings` は同期の警告、`status` はアプリの書き込みが SQLite から受け取った結果
  * （ops.ts の runStatement。書き込みを含まない遷移では null）。
  */
-export type TransitionOutcome = { warnings: string[]; status: string | null }
+export type TransitionOutcome = {
+  warnings: SyncWarning[]
+  status: string | null
+}
 
 /**
  * 1つの遷移を当てる。
@@ -785,7 +793,7 @@ async function syncWithWrite(
     }
     return out
   }
-  let warnings: string[]
+  let warnings: SyncWarning[]
   try {
     warnings = (
       await lib.performSync(

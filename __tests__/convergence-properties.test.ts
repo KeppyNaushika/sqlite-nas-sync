@@ -502,8 +502,9 @@ describe('3端末の収束（性質）', () => {
           const syncAll = async (): Promise<void> => {
             for (const client of clients) {
               warnings.push(
-                ...(await performSync(client.db, client.config, TABLES))
-                  .warnings
+                ...(
+                  await performSync(client.db, client.config, TABLES)
+                ).warnings.map((entry) => entry.message)
               )
             }
           }
