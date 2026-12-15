@@ -554,9 +554,10 @@ describe('changelog', () => {
       expect(readChangelog(db, 0)).toHaveLength(2)
 
       const wall = describeChangelogPruneWall(db, 7)
-      expect(wall).toContain('id=1')
-      expect(wall).toContain('not-a-timestamp')
-      expect(wall).toContain('1 expired')
+      expect(wall?.code).toBe('changelogPruneBlocked')
+      expect(wall?.message).toContain('id=1')
+      expect(wall?.message).toContain('not-a-timestamp')
+      expect(wall?.message).toContain('1 expired')
     })
 
     it('壁が何も塞いでいなければ黙っている', () => {

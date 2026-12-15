@@ -718,7 +718,7 @@ describe('列の増減へ追従する', () => {
       tables: ['notes'],
       instanceId: 'iid-a2',
     })
-    expect(result.warnings.join('\n')).toContain('seen')
+    expect(result.warnings.map((w) => w.message).join('\n')).toContain('seen')
     expect(rowsOf(db, 'notes')[0].seen).not.toBeNull()
   })
 

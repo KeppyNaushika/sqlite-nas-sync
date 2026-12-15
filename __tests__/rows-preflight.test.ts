@@ -338,7 +338,8 @@ describe('checkRowsPreconditions —— 時刻列（P15・穴7）', () => {
         now: () => Date.parse('2026-01-01T00:00:00.000Z'),
       })
       expect(result.warnings).toHaveLength(1)
-      expect(result.warnings[0]).toMatch(/大きく未来の値/)
+      expect(result.warnings[0].code).toBe('futureTimestamp')
+      expect(result.warnings[0].message).toMatch(/大きく未来の値/)
     } finally {
       db.close()
     }
@@ -501,10 +502,10 @@ describe('checkRowsPreconditions —— P5（親のいない子）', () => {
         { name: 'tags' },
       ]).warnings
       expect(warnings).toHaveLength(1)
-      expect(warnings[0]).toContain('notes')
-      expect(warnings[0]).toContain('tags')
-      expect(warnings[0]).toContain('9 件')
-      expect(warnings[0]).toContain('親のいない行')
+      expect(warnings[0].message).toContain('notes')
+      expect(warnings[0].message).toContain('tags')
+      expect(warnings[0].message).toContain('9 件')
+      expect(warnings[0].message).toContain('親のいない行')
     } finally {
       db.close()
     }
@@ -516,7 +517,9 @@ describe('checkRowsPreconditions —— P5（親のいない子）', () => {
     const db = openBroken(2)
     try {
       const warnings = checkRowsPreconditions(db, [{ name: 'tags' }]).warnings
-      expect(warnings.join('\n')).toMatch(/同期する表 notes/)
+      expect(warnings.map((w) => w.message).join('\n')).toMatch(
+        /同期する表 notes/
+      )
     } finally {
       db.close()
     }
@@ -534,7 +537,7 @@ describe('checkRowsPreconditions —— P5（親のいない子）', () => {
       db.prepare(`INSERT INTO pages VALUES ('p1', 'missing')`).run()
       const warnings = checkRowsPreconditions(db, [{ name: 'notes' }]).warnings
       expect(warnings).toHaveLength(1)
-      expect(warnings[0]).toMatch(/^同期しない表 pages/)
+      expect(warnings[0].message).toMatch(/^同期しない表 pages/)
     } finally {
       db.close()
     }
@@ -563,10 +566,12 @@ describe('checkRowsPreconditions —— P5（親のいない子）', () => {
       const warnings = checkRowsPreconditions(db, [{ name: 'tags' }]).warnings
       // 個別に並ぶのは10表まで、残りの4表は1行にまとまる
       expect(warnings).toHaveLength(11)
-      expect(warnings[10]).toContain('ほか 4 表')
-      expect(warnings[10]).toContain('800 件')
+      expect(warnings[10].message).toContain('ほか 4 表')
+      expect(warnings[10].message).toContain('800 件')
       // 2800 件の違反があっても、文字数は素直な長さに収まる
-      expect(warnings.join('\n').length).toBeLessThan(2000)
+      expect(warnings.map((w) => w.message).join('\n').length).toBeLessThan(
+        2000
+      )
     } finally {
       db.close()
     }
@@ -591,7 +596,7 @@ describe('checkRowsPreconditions —— P5（親のいない子）', () => {
       ).run()
       const warnings = checkRowsPreconditions(db, [{ name: 'child' }]).warnings
       expect(warnings).toHaveLength(1)
-      expect(warnings[0]).toContain('ほか 2 表')
+      expect(warnings[0].message).toContain('ほか 2 表')
     } finally {
       db.close()
     }

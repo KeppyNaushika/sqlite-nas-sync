@@ -408,9 +408,7 @@ describe('無駄な転送の抑制', () => {
 
     const result = await syncA.syncNow()
     expect(
-      result.warnings.some((warning) =>
-        warning.startsWith('欠けていた同期の仕組みを作り直した')
-      )
+      result.warnings.some((warning) => warning.code === 'machineryRepaired')
     ).toBe(true)
     expect(transfersOf(result.transfers).uploads).toBe(1)
   })

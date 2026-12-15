@@ -25,6 +25,11 @@ export const SNS_META_KEYS = {
   lastInstance: 'sns.lastInstance',
   lastLamport: 'sns.lastLamport',
   syncedTables: 'sns.syncedTables',
+  /**
+   * 人が見分けるためのこのクライアントの名前（`SyncConfig.clientLabel`）。
+   * NAS 上のコピーに載り、同じ `clientId` の衝突を知らせるときに相手の名前として読む
+   */
+  clientLabel: 'sns.clientLabel',
 } as const
 
 /** {@link SNS_META_KEYS} の値の型。 */

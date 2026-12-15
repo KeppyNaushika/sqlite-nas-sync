@@ -99,7 +99,7 @@ function client(id: (typeof CLIENT_IDS)[number]): Client {
 async function syncAll(): Promise<void> {
   for (const target of clients) {
     const result = await performSync(target.db, target.config, TABLES)
-    warnings.push(...result.warnings)
+    warnings.push(...result.warnings.map((entry) => entry.message))
   }
 }
 

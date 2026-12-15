@@ -116,6 +116,14 @@ export interface SyncConfig {
   /** このクライアントの一意識別子（UUID推奨） */
   clientId: string
   /**
+   * このクライアントを人が見分けるための名前。ホスト名など。
+   *
+   * NAS 上のコピーに記録する。同じ `clientId` を使う別のクライアントを検出したとき、
+   * 警告 `clientIdConflict` の `detail` に、自分の名前と相手の名前を入れる。
+   * 省略すると記録しない。
+   */
+  clientLabel?: string
+  /**
    * 自動検出から除外するテーブル名の配列。
    * @defaultValue `[]`
    */
@@ -417,6 +425,73 @@ export interface ParentDeletedRecord {
 }
 
 /**
+ * 警告の種別（{@link SyncWarning.code}）。
+ *
+ * | 種別 | いつ出るか | `detail` |
+ * | --- | --- | --- |
+ * | `orphanRows` | `setupSync`: 親行のない子行がある。同期するテーブルの子行は、同期を始めるとユーザーテーブルから外れる | `{ table?, count, parents?, synced, otherTables? }` |
+ * | `futureTimestamp` | `setupSync`: 時刻列に現在より大きく先の時刻がある | `{ table, column, value }` |
+ * | `addedColumnDefault` | `setupSync`: テーブルに増えた列が `NOT NULL` で、既定値が定数でない | `{ table, column }` |
+ * | `tableRespelled` | `setupSync`: テーブル名の大文字と小文字だけが変わったので、内部テーブルの名前をそろえた | `{ table, previous }` |
+ * | `rebuildFlagLeft` | 前回の同期がユーザーテーブルへの反映の途中で止まった印が残っていたので消した | なし |
+ * | `unrecordedChangesRecorded` | `setupSync`: トリガーが無かったテーブルで、その間の変更を記録した | `{ table, changed, deleted }` |
+ * | `unrecordedChangesSkipped` | `setupSync`: トリガーが無かったテーブルで、その間の変更を記録しなかった | `{ tables, reason, pendingTables? }` |
+ * | `invalidRetentionDays` | `changelogRetentionDays` が使えない値なので既定値に戻した | `{ configured, used }` |
+ * | `restoredFromBackup` | ローカルの DB がバックアップから戻された形跡がある | `{ kind, local, copy }` |
+ * | `copyUnreadable` | NAS 上の自分のコピーを読めず、バックアップから戻されたかを確かめられなかった | `{ path }` |
+ * | `machineryMissing` | 同期の仕組み（内部テーブルの行・トリガー）が欠けている | `{ count, example }` |
+ * | `machineryRepaired` | 欠けていた同期の仕組みを作り直した | なし |
+ * | `clientIdConflict` | 同じ `clientId` を使う別のクライアントがある。**この警告が出た回は同期を途中で止める** | `{ clientId, instanceId, copyInstanceId, label, copyLabel }` |
+ * | `remoteUnreadable` | 他のクライアントのコピーを開けなかった | `{ clientId }` |
+ * | `remoteSchemaMismatch` | スキーマのバージョンが違うので同期しなかった。`skippedRemotes` にも載る | `{ clientId, localVersion, remoteVersion }` |
+ * | `remoteSkipped` | そのクライアントを今回は同期できなかった | `{ clientId, reason }` |
+ * | `tableSkipped` | そのテーブルを今回は同期できなかった | `{ clientId, table, reason }` |
+ * | `remoteSyncFailed` | そのクライアントからの取り込みが失敗した。次の同期で読み直す | `{ clientId, error }` |
+ * | `rebuildDeferred` | 同期の途中でアプリケーションが書き込んだので、ユーザーテーブルへの反映を見送った。次の同期で反映する | `{ reason, skips }` |
+ * | `rebuildFailed` | 外部キーの違反が残るので、そのテーブルへの反映をやめた | `{ reason }` |
+ * | `unplaceable` | その行は `NOT NULL`・`CHECK`・親行がまだ届いていないことなどでユーザーテーブルに入らなかった。原因がなくなれば次の同期で入る。親行が削除されているために入らない子行は `parentDeleted` に出る | `{ table, id, reason }` |
+ * | `changelogPruneBlocked` | `_changelog` に時刻として読めない `changedAt` があり、その先の古い行を消せない | `{ id, changedAt, blocked }` |
+ */
+export type SyncWarningCode =
+  | 'orphanRows'
+  | 'futureTimestamp'
+  | 'addedColumnDefault'
+  | 'tableRespelled'
+  | 'rebuildFlagLeft'
+  | 'unrecordedChangesRecorded'
+  | 'unrecordedChangesSkipped'
+  | 'invalidRetentionDays'
+  | 'restoredFromBackup'
+  | 'copyUnreadable'
+  | 'machineryMissing'
+  | 'machineryRepaired'
+  | 'clientIdConflict'
+  | 'remoteUnreadable'
+  | 'remoteSchemaMismatch'
+  | 'remoteSkipped'
+  | 'tableSkipped'
+  | 'remoteSyncFailed'
+  | 'rebuildDeferred'
+  | 'rebuildFailed'
+  | 'unplaceable'
+  | 'changelogPruneBlocked'
+
+/**
+ * 警告1つ。
+ *
+ * `code` と `detail` の形は公開の契約で、変えるときは CHANGELOG で知らせる。
+ * `message` は人が読むための文で、文面は版によって変わりうる。
+ */
+export interface SyncWarning {
+  /** 警告の種別 */
+  code: SyncWarningCode
+  /** 人が読むための文 */
+  message: string
+  /** 種別ごとの詳細。形は {@link SyncWarningCode} の表のとおり */
+  detail?: Record<string, unknown>
+}
+
+/**
  * 同期実行の結果統計。
  *
  * {@link SyncInstance.syncNow} の戻り値として返される。
@@ -499,36 +574,14 @@ export interface SyncResult {
    */
   parentReturned: ParentDeletedRecord[]
   /**
-   * 致命的でない警告メッセージの配列。
+   * 致命的でない警告の配列（{@link SyncWarning}）。
    *
    * 同期は続いているが、利用者に伝えないと気づかれないまま残る問題がここに載る。
    * アプリケーションの利用者に見える場所へ出すこと。
-   * 出るのは次のとおりである。
-   *
-   * `setupSync` で見つかったもの（`setupSync` の後の最初の同期の結果にだけ載る）:
-   *
-   * - 同期するテーブル、または同期するテーブルを親とするテーブルに、親行のない子行がある。この状態で同期を始めると、その子行はユーザーテーブルから外れる（バージョンは残る）
-   * - 同期しないテーブルに、親行のない子行がある
-   * - 時刻列に、現在より1年以上先の時刻がある
-   * - `_sns_rebuilding` に行が残っていたので消した（前回の同期がユーザーテーブルへの反映の途中で止まった可能性がある）
-   * - テーブルに増えた列が `NOT NULL` で、既定値が定数でない
-   *
-   * 同期のたびに調べるもの:
-   *
-   * - `changelogRetentionDays: … is not a usable number of days, falling back to …` — 設定値が使えないので既定値に戻した
-   * - ローカルの DB がバックアップから戻された形跡がある（NAS 上の自分のコピーに記録した値より、ローカルの DB の値が小さい）。NAS 上の自分のコピーを読めず、これを確かめられなかったときも出る
-   * - 同期の仕組み（内部テーブルの行・トリガー）が欠けていた。欠けていたものを作り直し、作り直したことも出る。作り直しに伴う警告も出る
-   * - NAS 上の自分のコピーが、同じ `clientId` を使う別のクライアントに書き換えられている。**この警告が出た回は同期を途中で止める**
-   * - `Failed to open remote database: <clientId>` — そのクライアントのコピーを開けなかった
-   * - `Skipping client <clientId>: schema version mismatch (local=…, remote=…)` — スキーマのバージョンが違うので同期しなかった（`skippedRemotes` にも載る）
-   * - `Skipped remote <clientId>: …` / `Skipped table <テーブル>: …` — そのクライアント、またはそのテーブルを今回は同期できなかった
-   * - `Sync failed for client <clientId>: …` — そのクライアントからの取り込みが失敗した。次の同期で読み直す
-   * - `Rebuild deferred: …` — 同期の途中でアプリケーションが書き込んだので、ユーザーテーブルへの反映を見送った。次の同期で反映する。3回続くと、次の同期では反映の計算と書き込みを1つのトランザクションで行うので、その間はアプリケーションの書き込みが待たされる
-   * - `Rebuild failed: …` — 外部キーの違反が残るので、そのテーブルへの反映をやめた
-   * - `Unplaceable <テーブル>:<主キー>: <理由>` — その行は `NOT NULL`・`CHECK`・親行がまだ届いていないことなどでユーザーテーブルに入らなかった。変更は保持しているので、原因がなくなれば次の同期でユーザーテーブルに入る。親行が削除されているために入らない子行は、ここではなく `parentDeleted` に出る
-   * - `_changelog id=… has an unparseable changedAt …` — `changedAt` を時刻として読めない行があり、その先の古い行を `_changelog` から消せない
+   * 警告は {@link SyncWarning.code} で見分ける。`message` の文面は契約に含めない。
+   * `setupSync` で見つかったものは、`setupSync` の後の最初の同期の結果にだけ載る。
    */
-  warnings: string[]
+  warnings: SyncWarning[]
   /**
    * スキーマのバージョンが違うので同期しなかったクライアントの一覧（{@link SkippedRemote}）。
    *

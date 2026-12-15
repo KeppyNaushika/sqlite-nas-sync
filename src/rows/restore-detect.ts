@@ -193,6 +193,8 @@ type RowsRestoreIssueKind =
 interface RowsRestoreIssue {
   kind: RowsRestoreIssueKind
   message: string
+  /** 警告の `detail` に載せる値 */
+  detail: Record<string, unknown>
 }
 
 /** {@link checkRestoreBeforeImport} の結果。 */
@@ -250,6 +252,7 @@ export async function checkRestoreBeforeImport(
       message:
         `NAS 上の自分のコピー ${filePath} が読めない。` +
         `この回は、DB がバックアップから戻されたかどうかを判定できない`,
+      detail: { path: filePath },
     })
     return report
   }
@@ -279,6 +282,7 @@ export async function checkRestoreBeforeImport(
         `手元の lamport (${lamport}) が、NAS 上の自分のコピーに記録した値 ` +
         `(${copyLastLamport}) より小さい。` +
         `DB がバックアップから戻されたか、外で書き換えられた可能性がある`,
+      detail: { kind: 'lamport', local: lamport, copy: copyLastLamport },
     })
   }
   const generation = readSnsMetaNumber(db, SNS_META_KEYS.generation)
@@ -293,6 +297,7 @@ export async function checkRestoreBeforeImport(
       message:
         `手元の sns.generation (${generation}) が、NAS 上の自分のコピーの値 ` +
         `(${copyGeneration}) より小さい。DB がバックアップから戻された可能性がある`,
+      detail: { kind: 'generation', local: generation, copy: copyGeneration },
     })
   }
   return report
@@ -306,6 +311,10 @@ interface RowsCopyOwnershipReport {
   copyInstanceId: string | null
   /** 自分の `sns.instanceId` */
   instanceId: string
+  /** 写しに載っていた `sns.clientLabel`（無ければ `null`） */
+  copyLabel: string | null
+  /** 自分の `sns.clientLabel`（無ければ `null`） */
+  label: string | null
   message?: string
 }
 
@@ -334,6 +343,8 @@ export async function checkCopyOwnership(
     taken: false,
     copyInstanceId: null,
     instanceId: mine,
+    copyLabel: null,
+    label: readSnsMeta(db, SNS_META_KEYS.clientLabel),
   }
   const filePath = selfCopyPath(location)
   if (!fs.existsSync(filePath)) return report
@@ -347,6 +358,7 @@ export async function checkCopyOwnership(
     report.copyInstanceId =
       readSnsMeta(handle.db, SNS_META_KEYS.instanceId) ??
       readClockInstanceId(handle.db)
+    report.copyLabel = readSnsMeta(handle.db, SNS_META_KEYS.clientLabel)
   } finally {
     handle.cleanup()
   }
@@ -354,7 +366,7 @@ export async function checkCopyOwnership(
     report.taken = true
     report.message =
       `NAS 上の自分のコピー ${filePath} の sns.instanceId が ` +
-      `${report.copyInstanceId} になっている（自分は ${mine}）。` +
+      `${report.copyInstanceId}${report.copyLabel === null ? '' : `（${report.copyLabel}）`} になっている（自分は ${mine}${report.label === null ? '' : `（${report.label}）`}）。` +
       `同じ clientId を使うクライアントが他にあるので、この回の同期を止めた。` +
       `clientId はクライアントごとに別の値にすること`
   }

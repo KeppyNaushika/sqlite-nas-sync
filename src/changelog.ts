@@ -4,7 +4,8 @@
  * @module changelog
  */
 import Database from 'better-sqlite3'
-import { ChangelogEntry, DEFAULTS } from './types'
+import { ChangelogEntry, DEFAULTS, SyncWarning } from './types'
+import { warning } from './warnings'
 
 /**
  * 保持期間の設定値を、SQLへ渡してよい値へ均す。
@@ -385,12 +386,12 @@ export function cleanupChangelog(
  *
  * @param db - 読み取り対象のSQLiteデータベース接続
  * @param retentionDays - 掃除に使う保持期間（判定を掃除と揃えるために受ける）
- * @returns 壁が実際に何かを塞いでいれば説明文。そうでなければ `null`
+ * @returns 壁が実際に何かを塞いでいれば警告。そうでなければ `null`
  */
 export function describeChangelogPruneWall(
   db: Database.Database,
   retentionDays: number
-): string | null {
+): SyncWarning | null {
   const days = normalizeRetentionDays(retentionDays)
 
   const wall = db
@@ -413,11 +414,13 @@ export function describeChangelogPruneWall(
     .get(wall.id, days) as { blockedCount: number }
   if (blocked.blockedCount === 0) return null
 
-  return (
+  return warning(
+    'changelogPruneBlocked',
     `_changelog id=${wall.id} has an unparseable changedAt (${JSON.stringify(wall.changedAt)}), ` +
-    `blocking cleanup of ${blocked.blockedCount} expired entries after it. ` +
-    `The row is kept on purpose: removing it would open a changelog gap. ` +
-    `Fix or rewrite that changedAt to let cleanup continue.`
+      `blocking cleanup of ${blocked.blockedCount} expired entries after it. ` +
+      `The row is kept on purpose: removing it would open a changelog gap. ` +
+      `Fix or rewrite that changedAt to let cleanup continue.`,
+    { id: wall.id, changedAt: wall.changedAt, blocked: blocked.blockedCount }
   )
 }
 

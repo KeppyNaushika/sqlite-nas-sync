@@ -10,6 +10,7 @@
  *
  * @module tools/explore-worker
  */
+import type { SyncWarning } from '../src/types'
 import * as path from 'path'
 import { ExploreConfig, TABLE_SETS } from './explore/config'
 import {
@@ -264,7 +265,7 @@ async function writeReport(
           world,
           ctx.transitions[index]
         )
-        warningsByStep.push(outcome.warnings)
+        warningsByStep.push(outcome.warnings.map((entry) => entry.message))
         edgeFailure = failureWarning(outcome.warnings)
       } catch (error) {
         warningsByStep.push([`例外: ${String(error)}`])
@@ -459,7 +460,7 @@ async function describeSchedules(
           world,
           ctx.transitions[index]
         )
-        warningsByStep.push(outcome.warnings)
+        warningsByStep.push(outcome.warnings.map((entry) => entry.message))
         recordIssued(history, ctx.transitions[index], outcome.status)
       }
       const state = ctx.prober.canonical(world)
@@ -549,7 +550,7 @@ async function expand(work: ExpandUnit[]): Promise<void> {
       }
       try {
         ctx.stats.transitions += 1
-        let warnings: string[]
+        let warnings: SyncWarning[]
         let status: string | null
         try {
           const outcome = await applyTransition(ctx.lib, child, transition)

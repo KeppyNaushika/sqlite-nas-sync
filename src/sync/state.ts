@@ -10,6 +10,7 @@
  */
 import Database from 'better-sqlite3'
 import { SyncResult } from '../types'
+import { warning } from '../warnings'
 
 /**
  * `_sync_state` テーブルから、その相手をどこまで読んだか（`lastSeenId`）を取得する。
@@ -69,9 +70,13 @@ export function recordSkippedRemote(
   if (result.skippedRemotes.some((s) => s.clientId === clientId)) return
   result.skippedRemotes.push({ clientId, remoteVersion, localVersion })
   result.warnings.push(
-    `Skipping client ${clientId}: schema version mismatch (local=${localVersion}, remote=${remoteVersion ?? 'unknown'})` +
-      (formatDiffers
-        ? ` — the schema versions match but the library data format differs; update sqlite-nas-sync on both clients to the same version`
-        : '')
+    warning(
+      'remoteSchemaMismatch',
+      `Skipping client ${clientId}: schema version mismatch (local=${localVersion}, remote=${remoteVersion ?? 'unknown'})` +
+        (formatDiffers
+          ? ` — the schema versions match but the library data format differs; update sqlite-nas-sync on both clients to the same version`
+          : ''),
+      { clientId, localVersion, remoteVersion, formatDiffers }
+    )
   )
 }

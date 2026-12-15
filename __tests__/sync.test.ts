@@ -201,9 +201,9 @@ describe('performSync', () => {
     const result = await performSync(dbB, configB, TABLES)
 
     expect(result.inserted).toBe(0)
-    expect(
-      result.warnings.some((w) => w.includes('schema version mismatch'))
-    ).toBe(true)
+    expect(result.warnings.some((w) => w.code === 'remoteSchemaMismatch')).toBe(
+      true
+    )
 
     // 構造化されたskippedRemotesにも記録される。
     // `_sync_meta.schemaVersion` は `<アプリの版>;sns-format=rows1` の形で持つが、
@@ -215,7 +215,9 @@ describe('performSync', () => {
         localVersion: 'v2',
       },
     ])
-    expect(result.warnings.some((w) => w.includes('sns-format'))).toBe(false)
+    expect(result.warnings.some((w) => w.message.includes('sns-format'))).toBe(
+      false
+    )
 
     dbB.close()
   })
@@ -247,7 +249,9 @@ describe('performSync', () => {
     const { db: dbB, dbPath: pathB } = createClientDb('client-b')
     const result = await performSync(dbB, makeConfig(pathB, 'client-b'), TABLES)
 
-    expect(result.warnings.some((w) => w.includes('corrupt'))).toBe(true)
+    expect(result.warnings.some((w) => w.message.includes('corrupt'))).toBe(
+      true
+    )
 
     dbB.close()
   })

@@ -64,7 +64,9 @@ describe('自己参照の外部キーを持つ表', () => {
     ).map((row) => row.id)
 
   const unplaceable = (result: SyncResult): string[] =>
-    result.warnings.filter((warning) => warning.includes('Unplaceable'))
+    result.warnings
+      .filter((warning) => warning.code === 'unplaceable')
+      .map((warning) => warning.message)
 
   it('同じ端末で親と子を書いて同期しても、両方が残る', async () => {
     const a = open(makeDb('a.sqlite'), 'a')

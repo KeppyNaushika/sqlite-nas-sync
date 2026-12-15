@@ -15,19 +15,22 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { performSync } from '../src/sync'
 import { createSyncFixture, TABLES } from './helpers/sync-fixtures'
+import type { SyncWarning } from '../src/types'
 
 describe('同期経路（tag_notes は ON DELETE CASCADE）', () => {
   const fixture = createSyncFixture('test-data-fk-missing-parent')
   beforeEach(fixture.prepare)
   afterEach(fixture.cleanup)
 
-  const syncFailures = (warnings: string[]): string[] =>
-    warnings.filter((warning) => warning.includes('Sync failed'))
+  const syncFailures = (warnings: SyncWarning[]): string[] =>
+    warnings
+      .filter((warning) => warning.code === 'remoteSyncFailed')
+      .map((warning) => warning.message)
 
   it('親を消すのと入れ違いに子が足されても、取り込みは巻き戻らない', async () => {
     const a = fixture.createClientDb('client-a')
     const b = fixture.createClientDb('client-b')
-    const warnings: string[] = []
+    const warnings: SyncWarning[] = []
     const round = async (): Promise<void> => {
       warnings.push(
         ...(
@@ -99,7 +102,7 @@ describe('同期経路（tag_notes は ON DELETE CASCADE）', () => {
     // LWW の1で作り直しが勝つので、アプリケーションが書いた時刻が削除の時刻より古くても、親行 g1 と子行 n1 は全クライアントに残る。
     const a = fixture.createClientDb('client-a')
     const c = fixture.createClientDb('client-c')
-    const warnings: string[] = []
+    const warnings: SyncWarning[] = []
     const round = async (): Promise<void> => {
       warnings.push(
         ...(

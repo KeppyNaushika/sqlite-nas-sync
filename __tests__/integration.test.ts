@@ -661,7 +661,7 @@ describe('Integration Tests', () => {
       // スキーマが異なるので同期がスキップされる
       expect(result.inserted).toBe(0)
       expect(
-        result.warnings.some((w) => w.includes('schema version mismatch'))
+        result.warnings.some((w) => w.code === 'remoteSchemaMismatch')
       ).toBe(true)
     })
   })

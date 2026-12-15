@@ -2,9 +2,9 @@
  * 各状態で調べる性質。
  *
  * 1. **取り込みが失敗として飲み込まれないこと** —— `result.warnings` に
- *    `Sync failed for client …` が1件でも出たら違反（その相手からの同期が永久に止まる。
- *    唯一許されない壊れ方）。相手のDBを開けなかった `Failed to open remote database`、
- *    作り直しの失敗・先送り（`Rebuild failed` / `Rebuild deferred`）も同じ扱いにする。
+ *    `remoteSyncFailed` が1件でも出たら違反（その相手からの同期が永久に止まる。
+ *    唯一許されない壊れ方）。相手のDBを開けなかった `remoteUnreadable`、
+ *    作り直しの失敗・先送り（`rebuildFailed` / `rebuildDeferred`）も同じ扱いにする。
  *    `performSync` が例外を投げた場合も違反。
  * 2. **収束すること** —— その状態から全端末を round-robin で同期し、状態が動かなく
  *    なったとき全端末の中身が一致すること。一致しない行が1つでも残れば違反
@@ -32,6 +32,7 @@
  *
  * @module tools/explore/probe
  */
+import type { SyncWarning, SyncWarningCode } from '../../src/types'
 import { ExploreConfig, TABLE_SETS } from './config'
 import { viewOf } from './history'
 import { JudgmentLedger, checkAppTables, collectVersions } from './judgments'
@@ -52,20 +53,21 @@ import { Library, World, applyTransition } from './world'
  * 取り込みの失敗として扱う警告（性質の1「同期が止まらない」）。
  *
  * 案A（docs/rows-table-design.md §8.1）の作り直しの失敗も数える。
- * `Rebuild deferred`（他の接続が居るので作り直しを先送りした）も**検査器の中では違反**である
+ * `rebuildDeferred`（他の接続が居るので作り直しを先送りした）も**検査器の中では違反**である
  * ——検査器は端末ごとに接続を1本しか開かないので、先送りが起きたなら判定の前提が崩れている。
  */
-export function failureWarning(warnings: string[]): string | null {
+export function failureWarning(warnings: SyncWarning[]): string | null {
   return (
-    warnings.find(
-      (warning) =>
-        warning.startsWith('Sync failed for client ') ||
-        warning.startsWith('Failed to open remote database') ||
-        warning.startsWith('Rebuild failed') ||
-        warning.startsWith('Rebuild deferred')
-    ) ?? null
+    warnings.find((warning) => FAILURE_CODES.has(warning.code))?.message ?? null
   )
 }
+
+const FAILURE_CODES: ReadonlySet<SyncWarningCode> = new Set([
+  'remoteSyncFailed',
+  'remoteUnreadable',
+  'rebuildFailed',
+  'rebuildDeferred',
+])
 
 export type ViolationKind =
   | 'exception'
@@ -240,7 +242,7 @@ export class Prober {
       chain.push(key)
       chainStates.push(state.key)
 
-      let warnings: string[]
+      let warnings: SyncWarning[]
       try {
         this.stats.probeSyncs += 1
         warnings = (
@@ -257,7 +259,10 @@ export class Prober {
         if (trace) trace.detail = verdict.summary
         break
       }
-      trace?.steps.push({ client, warnings })
+      trace?.steps.push({
+        client,
+        warnings: warnings.map((warning) => warning.message),
+      })
       const judgment = this.checkJudgments(world)
       if (judgment !== null) {
         verdict = { ok: false, kind: 'judgment', syncs: 0, summary: judgment }

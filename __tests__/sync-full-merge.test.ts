@@ -533,7 +533,7 @@ describe('フルマージ（ギャップ検出時）', () => {
     // Bが再同期 → 新しい値が取れる
     const result = await performSync(dbB, makeConfig(pathB, 'client-b'), TABLES)
     expect(
-      result.warnings.filter((w) => w.includes('Sync failed')).length
+      result.warnings.filter((w) => w.code === 'remoteSyncFailed').length
     ).toBe(0)
 
     const user = dbB.prepare(`SELECT * FROM users WHERE id = 'u1'`).get() as any

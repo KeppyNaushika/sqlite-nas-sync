@@ -189,9 +189,9 @@ describe('同期結果の報告', () => {
       ]
       expect(resultA.parentDeleted).toEqual(expected)
       expect(resultA.parentReturned).toEqual([])
-      expect(
-        resultA.warnings.filter((w) => w.startsWith('Unplaceable'))
-      ).toEqual([])
+      expect(resultA.warnings.filter((w) => w.code === 'unplaceable')).toEqual(
+        []
+      )
       expect(rows(a.db, 'notes')).toEqual([])
 
       // b では入っていた子が入らなくなる。ここでも同じ行が知らされる

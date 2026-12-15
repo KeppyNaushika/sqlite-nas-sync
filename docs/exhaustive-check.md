@@ -108,8 +108,8 @@ npm run explore -- --help                         # 引数の一覧
 
 ### 性質（各状態で）
 
-1. **取り込みが失敗として飲み込まれない** —— 遷移でも検査の同期でも、`result.warnings` に `Sync failed for client …` が出たら違反（その相手からの同期が永久に止まる）。
-   相手の DB を開けなかった `Failed to open remote database` と、作り直しの失敗・先送り（`Rebuild failed` / `Rebuild deferred`）も違反に数える。
+1. **取り込みが失敗として飲み込まれない** —— 遷移でも検査の同期でも、`result.warnings` に `remoteSyncFailed` が出たら違反（その相手からの同期が永久に止まる）。
+   相手の DB を開けなかった `remoteUnreadable` と、作り直しの失敗・先送り（`rebuildFailed` / `rebuildDeferred`）も違反に数える。
    検査器は端末ごとに接続を1本しか開かないので、先送りが起きたなら判定の前提が崩れている。
    `performSync` が例外を投げても違反
 2. **収束する** —— その状態から全端末を round-robin で同期し、状態が動かなくなったとき全端末の中身が一致すること。

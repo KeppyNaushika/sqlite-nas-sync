@@ -97,6 +97,7 @@ import { SyncWorker, createSyncWorker } from '../worker-host'
 import { KeyLookup, keyLookup } from '../rows/key-lookup'
 import { SNS_META_KEYS, readSnsMeta } from '../rows/meta'
 import { STEP_MS, yieldToEventLoop } from '../event-loop'
+import { warning } from '../warnings'
 
 /**
  * `SyncInstance` が全体で1つ持つ記憶（設計書 §3.7.4）。
@@ -207,8 +208,12 @@ async function performRowsSyncWith(
   }
   if (retentionDays !== configuredRetentionDays) {
     result.warnings.push(
-      `changelogRetentionDays: ${String(configuredRetentionDays)} is not a usable ` +
-        `number of days, falling back to ${retentionDays}.`
+      warning(
+        'invalidRetentionDays',
+        `changelogRetentionDays: ${String(configuredRetentionDays)} is not a usable ` +
+          `number of days, falling back to ${retentionDays}.`,
+        { configured: configuredRetentionDays, used: retentionDays }
+      )
     )
   }
 
@@ -246,7 +251,17 @@ async function performRowsSyncWith(
     // 相手はその id を読み終えたものとして読み飛ばすので、次の読みでフルマージさせる。
     // 振る id はコピーを読んだ相手の読み位置より大きくする
     if (restored) announceFullMerge(localDb, restore.copyCursorLimit)
-    for (const issue of restore.issues) result.warnings.push(issue.message)
+    for (const issue of restore.issues) {
+      result.warnings.push(
+        warning(
+          issue.kind === 'copy-unreadable'
+            ? 'copyUnreadable'
+            : 'restoredFromBackup',
+          issue.message,
+          issue.detail
+        )
+      )
+    }
   }
 
   const machinery = checkRowsMachinery(localDb, specs)
@@ -256,13 +271,19 @@ async function performRowsSyncWith(
     // 「旗の残り」だけは必ず書く（§3.10 の I）
     const first = machinery.issues[0]
     result.warnings.push(
-      `同期の仕組み（内部テーブルの行・トリガー）が ${machinery.issues.length} 件欠けている（例: ${first.message}）`
+      warning(
+        'machineryMissing',
+        `同期の仕組み（内部テーブルの行・トリガー）が ${machinery.issues.length} 件欠けている（例: ${first.message}）`,
+        { count: machinery.issues.length, example: first.message }
+      )
     )
     if (machinery.rebuildingLeftover) {
       const leftover = machinery.issues.find(
         (issue) => issue.kind === 'rebuilding-leftover'
       )
-      if (leftover) result.warnings.push(leftover.message)
+      if (leftover) {
+        result.warnings.push(warning('rebuildFlagLeft', leftover.message))
+      }
     }
     // 旗の残りは**トリガーを作る前に**消す（§3.10 の I）
     clearRebuildingFlag(localDb)
@@ -271,9 +292,12 @@ async function performRowsSyncWith(
       instanceId: state.instanceId,
       appSchemaVersion: appPartOf(config.schemaVersion),
     })
-    for (const warning of migration.warnings) result.warnings.push(warning)
+    result.warnings.push(...migration.warnings)
     result.warnings.push(
-      `欠けていた同期の仕組みを作り直した（${migrationWording(migration.from)}）`
+      warning(
+        'machineryRepaired',
+        `欠けていた同期の仕組みを作り直した（${migrationWording(migration.from)}）`
+      )
     )
     // 取り付け直しは `_tombstone` や `_changelog` を作り直す。印が前と同じ値に
     // 戻ることもありうるので、印に頼らず必ず上げ直す
@@ -393,8 +417,18 @@ async function performRowsSyncWith(
         transfers.bytes += fileSize(selfPath)
         if (ownership.taken) {
           result.warnings.push(
-            ownership.message ??
-              'NAS 上の自分のコピーを、同じ clientId を使う別のクライアントが書いている'
+            warning(
+              'clientIdConflict',
+              ownership.message ??
+                'NAS 上の自分のコピーを、同じ clientId を使う別のクライアントが書いている',
+              {
+                clientId: config.clientId,
+                instanceId: ownership.instanceId,
+                copyInstanceId: ownership.copyInstanceId,
+                label: ownership.label,
+                copyLabel: ownership.copyLabel,
+              }
+            )
           )
           return false
         }
@@ -567,7 +601,11 @@ async function importAll(
       const handle = peer.handle
       if (handle === null) {
         result.warnings.push(
-          `Failed to open remote database: ${remote.clientId}`
+          warning(
+            'remoteUnreadable',
+            `Failed to open remote database: ${remote.clientId}`,
+            { clientId: remote.clientId }
+          )
         )
         continue
       }
@@ -625,7 +663,11 @@ async function importAll(
         outcome.status === 'imported' && outcome.changed.length === 0
       if (outcome.status === 'skipped') {
         result.warnings.push(
-          `Skipped remote ${remote.clientId}: ${outcome.reason ?? '不明'}`
+          warning(
+            'remoteSkipped',
+            `Skipped remote ${remote.clientId}: ${outcome.reason ?? '不明'}`,
+            { clientId: remote.clientId, reason: outcome.reason ?? null }
+          )
         )
         continue
       }
@@ -636,7 +678,15 @@ async function importAll(
       result.conflictsResolved += outcome.conflicts
       for (const skippedTable of outcome.skippedTables) {
         result.warnings.push(
-          `Skipped table ${skippedTable.table}: ${skippedTable.reason}`
+          warning(
+            'tableSkipped',
+            `Skipped table ${skippedTable.table}: ${skippedTable.reason}`,
+            {
+              clientId: remote.clientId,
+              table: skippedTable.table,
+              reason: skippedTable.reason,
+            }
+          )
         )
       }
       // カーソルは取り込みの**あと**に進める。あいだで落ちてももう一度取り込む
@@ -650,7 +700,11 @@ async function importAll(
       // 失敗した相手は覚えない（次の回は必ず読み直す）
       idle.peers.delete(remote.clientId)
       result.warnings.push(
-        `Sync failed for client ${remote.clientId}: ${String(error)}`
+        warning(
+          'remoteSyncFailed',
+          `Sync failed for client ${remote.clientId}: ${String(error)}`,
+          { clientId: remote.clientId, error: String(error) }
+        )
       )
     }
   }
@@ -798,11 +852,19 @@ async function rebuild(
   result.deleted += outcome.counts.deleted
   if (outcome.status === 'deferred') {
     result.warnings.push(
-      `Rebuild deferred: ${outcome.reason ?? '不明'}（見送り ${outcome.skips} 回目）`
+      warning(
+        'rebuildDeferred',
+        `Rebuild deferred: ${outcome.reason ?? '不明'}（見送り ${outcome.skips} 回目）`,
+        { reason: outcome.reason ?? null, skips: outcome.skips }
+      )
     )
   }
   if (outcome.status === 'excluded') {
-    result.warnings.push(`Rebuild failed: ${outcome.reason ?? '不明'}`)
+    result.warnings.push(
+      warning('rebuildFailed', `Rebuild failed: ${outcome.reason ?? '不明'}`, {
+        reason: outcome.reason ?? null,
+      })
+    )
   }
 }
 
@@ -913,7 +975,13 @@ function reportHiddenChanges(
     }
     // 前回もこの行が同じ筋で入らなかったなら、警告はもう出してある
     if (before !== undefined && before.cause === null) continue
-    result.warnings.push(`Unplaceable ${tableName}:${trueId}: ${entry.reason}`)
+    result.warnings.push(
+      warning(
+        'unplaceable',
+        `Unplaceable ${tableName}:${trueId}: ${entry.reason}`,
+        { table: tableName, id: trueId, reason: entry.reason }
+      )
+    )
   }
   for (const [token, entry] of unplaceableBefore) {
     if (entry.cause === null) continue
