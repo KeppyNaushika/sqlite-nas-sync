@@ -530,7 +530,15 @@ export function restoreWorld(
  *
  * @throws 原則2・原則3・原則4 の違反（検査器は遷移の例外を反例として経路つきで書き出す）
  */
-function applyOpWithClock(world: World, clientIndex: number, op: Op): string {
+function applyOpWithClock(
+  lib: Library,
+  world: World,
+  clientIndex: number,
+  op: Op
+): string {
+  if (op.kind === 'unrecorded') {
+    return applyUnrecorded(lib, world, clientIndex, op.op)
+  }
   const client = world.clients[clientIndex]
   const db = client.db
   const clock = concreteClock(world)
@@ -590,6 +598,86 @@ function applyOpWithClock(world: World, clientIndex: number, op: Op): string {
 }
 
 /**
+ * トリガーの無い間に書く（ops.ts の `unrecorded`、docs/principles.md 付則5）。
+ *
+ * アプリが `close()` して表を作り直し、その間に書き、`setupSync` し直した形を当てる。
+ * 同期する表のトリガーを全部落としてから書き、`setupSync` と同じ順で `migrateToRows` と帳簿の用意を流す。
+ * 移行は記録できなかった変更を版にする。
+ *
+ * 削除の原則の判定（judgments.ts の checkDeletionPrinciples）は当てない。
+ * あれはトリガーが書く版を確かめるもので、反映していない取り込みのある表では、移行は書き込みを記録しない（付則5）。
+ * 記録した版の時刻は、ほかの操作と同じく世界の時計へ書き換える。
+ */
+function applyUnrecorded(
+  lib: Library,
+  world: World,
+  clientIndex: number,
+  op: Op
+): string {
+  const client = world.clients[clientIndex]
+  const db = client.db
+  const clock = concreteClock(world)
+  const seqBefore =
+    (
+      db
+        .prepare(`SELECT seq FROM sqlite_sequence WHERE name = '_changelog'`)
+        .get() as { seq: number } | undefined
+    )?.seq ?? 0
+  const lamportBefore = (
+    db.prepare(`SELECT lamport FROM _sns_clock`).get() as { lamport: number }
+  ).lamport
+  const names = world.tables.map((entry) => entry.name)
+  for (const trigger of db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 5) = '_sns_'`
+    )
+    .pluck()
+    .all() as string[]) {
+    db.exec(`DROP TRIGGER "${trigger}"`)
+  }
+  const peers = world.clients
+    .filter((_, index) => index !== clientIndex)
+    .map((peer) => ({ id: peer.id, db: peer.db }))
+  const status = applyOp(db, client.id, peers, op)
+  lib.rebuild.migrateToRows(db, {
+    tables: names.map((name) => ({ name })),
+    instanceId: instanceIdFor(clientIndex),
+  })
+  lib.setupRowsLedgers(db)
+
+  // 移行が刻んだ現在時刻を、世界の時計へ書き換える（applyOpWithClock と同じ）
+  const stamped = new Set<string>([
+    ...(db
+      .prepare(`SELECT changedAt FROM _changelog WHERE id > ?`)
+      .pluck()
+      .all(seqBefore) as string[]),
+    ...(db
+      .prepare(`SELECT deletedAt FROM _tombstone WHERE _sns_lamport > ?`)
+      .pluck()
+      .all(lamportBefore) as string[]),
+  ])
+  db.prepare(`UPDATE _changelog SET changedAt = ? WHERE id > ?`).run(
+    clock,
+    seqBefore
+  )
+  db.prepare(`UPDATE _tombstone SET deletedAt = ? WHERE _sns_lamport > ?`).run(
+    clock,
+    lamportBefore
+  )
+  if (stamped.size > 0) {
+    const values = [...stamped]
+    const placeholders = values.map(() => '?').join(', ')
+    for (const table of ['_tombstone', ...names.map((n) => `_sns_rows_${n}`)]) {
+      db.prepare(
+        `UPDATE "${table}" SET _sns_ts = ?
+          WHERE _sns_lamport > ? AND _sns_ts IN (${placeholders})`
+      ).run(clock, lamportBefore, ...values)
+    }
+  }
+  return status
+}
+
+/**
  * 遷移の結果。`warnings` は同期の警告、`status` はアプリの書き込みが SQLite から受け取った結果
  * （ops.ts の runStatement。書き込みを含まない遷移では null）。
  */
@@ -610,7 +698,7 @@ export async function applyTransition(
     case 'op':
       return {
         warnings: [],
-        status: applyOpWithClock(world, transition.client, transition.op),
+        status: applyOpWithClock(lib, world, transition.client, transition.op),
       }
     case 'tick':
       setClock(world, null)
@@ -674,7 +762,7 @@ async function syncWithWrite(
   const write = (): void => {
     setClock(world, null)
     try {
-      status = applyOpWithClock(world, transition.client, transition.op)
+      status = applyOpWithClock(lib, world, transition.client, transition.op)
     } catch (error) {
       failure = error
       status = 'failed'

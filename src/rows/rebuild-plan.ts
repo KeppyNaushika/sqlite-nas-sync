@@ -94,6 +94,13 @@ export interface RebuildPlanTable {
   counts: RebuildPlanCounts
 }
 
+/** 表1つ分の `CREATE TABLE` と索引の文（`_sns_schema`）。 */
+export interface RebuildPlanSchema {
+  table: string
+  ddl: string
+  indexes: string[]
+}
+
 /** 1:1 の表の「真の id ↔ 表示している id」（`_sns_shown`）。 */
 interface RebuildPlanShown {
   table: string
@@ -127,6 +134,11 @@ export interface RebuildPlan {
   token: RebuildToken
   /** 適用する表（**親が先**の順） */
   apply: RebuildPlanTable[]
+  /**
+   * 適用する表の計算に使った `CREATE TABLE` と索引の文。
+   * 適用したら `_sns_schema` に残す（付則5）
+   */
+  schemas: RebuildPlanSchema[]
   shown: RebuildPlanShown[]
   hidden: RebuildPlanHidden[]
   unplaceable: RebuildPlanUnplaceable[]
@@ -202,7 +214,14 @@ export function computeRebuildPlan(
           collectOutputs(values, meta, candidate, shown, hidden, unplaceable)
         }
       }
-      return { token, apply, shown, hidden, unplaceable }
+      const schemas = schema.tables
+        .filter((table) => targets.has(table.name))
+        .map((table) => ({
+          table: table.name,
+          ddl: table.ddl,
+          indexes: table.indexes ?? [],
+        }))
+      return { token, apply, schemas, shown, hidden, unplaceable }
     } finally {
       values.close()
     }
@@ -265,6 +284,92 @@ function reviveValue(value: SqlValue): SqlValue {
   return value instanceof Uint8Array && !Buffer.isBuffer(value)
     ? Buffer.from(value)
     : value
+}
+
+/* ------------------------------------------------------------------ *
+ * 最後に把握していた内容（付則5）
+ * ------------------------------------------------------------------ */
+
+/** 表1つ分の、最後に把握していたユーザーテーブルの内容。 */
+export interface LastKnownTable {
+  name: string
+  /** 主キーの列（スキーマの文での名前） */
+  primaryKey: string
+  /** 書ける列（スキーマの文での名前。生成列を除く） */
+  columns: string[]
+  /** 置く行。主キーの列には表示している id が入る */
+  rows: Record<string, SqlValue>[]
+  /** 表示している id の正規形 → 真の id の正規形。違うものだけ */
+  trueIdOf: Map<string, string>
+  /** 勝者の真の id の正規形 → その後ろに隠れている真の id の正規形 */
+  hiddenBehind: Map<string, string[]>
+}
+
+/**
+ * 与えたスキーマのもとで、今の版の集合から置く行を計算する（付則5）。**DB は読むだけ**。
+ *
+ * 作り直しの計算と同じ `derive` を使い、スキーマだけを差し替える。
+ * スキーマは `schemaDb` の `sqlite_master` から読み、版は `db` から読む。
+ * 表を作り直す前のスキーマを `schemaDb` に作っておけば、作り直す直前のユーザーテーブルの内容が出る。
+ *
+ * @param db 版を読む DB
+ * @param schemaDb 同期する表の `CREATE TABLE` と索引だけがある DB
+ * @param tables 同期する表
+ * @param targets 内容を求める表。祖先の表も計算するが、返すのはこの表だけ
+ */
+export function deriveLastKnown(
+  db: Database.Database,
+  schemaDb: Database.Database,
+  tables: readonly string[],
+  targets: readonly string[]
+): Map<string, LastKnownTable> {
+  const known = tables.filter(
+    (table) =>
+      tableExists(schemaDb, table) && tableExists(db, rowsTableName(table))
+  )
+  const wanted = new Set(targets.filter((table) => known.includes(table)))
+  const computed = withAncestors(schemaDb, known, wanted)
+  const schema = readSchema(schemaDb, computed)
+  const metas = new Map(
+    computed.map((table) => [table, readMeta(schemaDb, table)])
+  )
+  const versions = readVersions(db, computed, metas)
+  const derived = derive(versions, schema)
+  const values = new ValueOrdering({ memoize: true })
+  try {
+    const result = new Map<string, LastKnownTable>()
+    for (const table of computed) {
+      if (!wanted.has(table)) continue
+      const meta = metas.get(table) as TableMeta
+      const shown: RebuildPlanShown[] = []
+      const hidden: RebuildPlanHidden[] = []
+      for (const candidate of (
+        derived.candidates.get(table) ?? new Map<string, CandidateResult>()
+      ).values()) {
+        collectOutputs(values, meta, candidate, shown, hidden, [])
+      }
+      const hiddenBehind = new Map<string, string[]>()
+      for (const entry of hidden) {
+        if (entry.winnerId === null) continue
+        const list = hiddenBehind.get(entry.winnerId) ?? []
+        list.push(entry.trueId)
+        hiddenBehind.set(entry.winnerId, list)
+      }
+      result.set(table, {
+        name: table,
+        primaryKey: meta.primaryKey,
+        columns: meta.storedColumns,
+        rows: (derived.rows.get(table) ?? []).map((row) =>
+          pick(row, meta.storedColumns)
+        ),
+        trueIdOf: new Map(shown.map((entry) => [entry.shownId, entry.trueId])),
+        hiddenBehind,
+      })
+    }
+    return result
+  } finally {
+    values.close()
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -723,7 +828,7 @@ class StoredRows {
  * 計画の行もアプリの表の行も、同じ宣言の表から `safeIntegers(true)` で読んでいるので、
  * 同じ値なら型も同じになる。型が違えば格納の形が違うので、入れ直す。
  */
-function sameValue(a: SqlValue, b: SqlValue): boolean {
+export function sameValue(a: SqlValue, b: SqlValue): boolean {
   if (Buffer.isBuffer(a) || Buffer.isBuffer(b)) {
     return Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.equals(b)
   }

@@ -65,6 +65,8 @@ export type ExploreConfig = {
   keepTimeUpdates: boolean
   /** **消してすぐ同じ id で作り直す**操作を範囲に入れるか（同上） */
   recreates: boolean
+  /** トリガーの無い間に書く操作（付則5）を範囲に入れる */
+  unrecorded: boolean
   /** `pruneChangelog`（相手をフルマージへ落とす）を範囲に入れるか */
   prune: boolean
   /**
@@ -148,6 +150,7 @@ export function defaultConfig(): ExploreConfig {
     deletes: true,
     keepTimeUpdates: false,
     recreates: false,
+    unrecorded: false,
     prune: true,
     syncWrite: 'both',
     scheduleKey: 'ops',
@@ -198,6 +201,7 @@ export function usage(): string {
     '  --no-delete         削除の操作を範囲に入れない',
     '  --keep-time-updates 時刻列を変えない UPDATE を範囲に入れる（案A の新しい操作）',
     '  --recreate          消してすぐ同じ id で作り直す操作を範囲に入れる（案A の新しい操作）',
+    '  --unrecorded        トリガーを外した間に書き、setupSync の移行で取り付け直す操作を範囲に入れる（付則5）',
     '  --no-prune          pruneChangelog（相手をフルマージへ落とす）を範囲に入れない',
     '  --sync-write WHEN   同期の最中（copyToNas が写しを作る前後）に書く遷移: both|before|after|none（既定 both）',
     '',
@@ -370,6 +374,9 @@ export function parseArgs(
       case '--recreate':
         config.recreates = true
         break
+      case '--unrecorded':
+        config.unrecorded = true
+        break
       case '--no-prune':
         config.prune = false
         break
@@ -419,6 +426,11 @@ export function parseArgs(
       '行の時刻（--times か --future-times）と --formats は1つ以上'
     )
   }
+  if (config.unrecorded && config.oracle !== null) {
+    // 参照実装はトリガーの無い間の書き込みを知らない。突き合わせると、記録しなかった
+    // 書き込み（反映していない取り込みのある表）を食い違いとして数える
+    throw new Error('--unrecorded と --oracle は一緒に使えない')
+  }
   return config
 }
 
@@ -439,6 +451,7 @@ export function describeConfig(config: ExploreConfig): string {
     `削除 ${config.deletes ? 'あり' : 'なし'}`,
     `時刻を変えない UPDATE ${config.keepTimeUpdates ? 'あり' : 'なし'}`,
     `消して作り直す ${config.recreates ? 'あり' : 'なし'}`,
+    `トリガーの無い間の書き込み ${config.unrecorded ? 'あり' : 'なし'}`,
     `pruneChangelog ${config.prune ? 'あり' : 'なし'}`,
     `同期の最中の書き込み ${config.syncWrite}`,
     `時計の遷移 ${config.tick ? 'あり' : 'なし'}`,

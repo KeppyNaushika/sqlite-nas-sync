@@ -753,6 +753,14 @@ class ImportIo {
         `INSERT INTO "_sns_dirty" ("tableName") VALUES (?)
          ON CONFLICT ("tableName") DO NOTHING`
     ).run(table)
+    // 反映していない取り込みがあることの印（付則5）。反映が消す
+    this.prepare(
+      this.db,
+      `mark-pending`,
+      () =>
+        `INSERT INTO "_sns_pending" ("tableName") VALUES (?)
+         ON CONFLICT ("tableName") DO NOTHING`
+    ).run(table)
   }
 
   /**

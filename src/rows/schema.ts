@@ -227,6 +227,26 @@ function createSharedTables(db: Database.Database): void {
     )
   `)
 
+  // 取り込みが版を変えたのに、まだユーザーテーブルへ反映していない表（付則5）。
+  // `_sns_dirty` はアプリの書き込みでも載るので、反映していない取り込みの有無はこれで見る。
+  // 取り込みが載せ、反映が消す
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS _sns_pending (
+      tableName TEXT PRIMARY KEY
+    )
+  `)
+
+  // 最後に反映したときの、表の `CREATE TABLE` と索引の文（付則5）。
+  // トリガーの無い間に作り直された表で、作り直す前の内容を計算し直すのに使う。
+  // `indexes` は文の JSON 配列。反映が書き、`setupSync` の移行が読む
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS _sns_schema (
+      tableName TEXT PRIMARY KEY,
+      ddl       TEXT NOT NULL,
+      indexes   TEXT NOT NULL
+    )
+  `)
+
   // 1:1 の表の「真の id ↔ 表示している id」。**主キーは (tableName, trueId)** で、
   // `(tableName, shownId)` には別に UNIQUE 索引を張る。どちらの向きにも1つしか
   // 無いことを DB に守らせないと、`TRUE_ID` が2つの答えを返しうる。
