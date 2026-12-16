@@ -40,7 +40,7 @@ import {
 } from './meta'
 import { RowsTableSpec, VERSION_COLUMNS, rowsTableName } from './schema'
 import { canonicalTableSpecs } from './table-name'
-import { rowsTriggerNames } from './triggers'
+import { allRowsTriggerNames } from './triggers'
 
 /* ------------------------------------------------------------------ *
  * 仕掛けの欠け
@@ -113,7 +113,7 @@ export function checkRowsMachinery(
         message: `${rowsTableName(spec.name)} が無い`,
       })
     }
-    for (const name of rowsTriggerNames(spec.name)) {
+    for (const name of allRowsTriggerNames(spec.name)) {
       if (triggerNames.has(name)) continue
       issues.push({
         kind: 'missing-trigger',

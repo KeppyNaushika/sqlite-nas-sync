@@ -64,13 +64,16 @@ const USED_CONDITION = `EXISTS (SELECT 1 FROM sqlite_master
 const TARGETS_SQL = `SELECT 'TRIGGER' AS kind, name, 1 AS ord FROM sqlite_master
     WHERE type = 'trigger' AND ${TRIGGER_CONDITION} AND ${USED_CONDITION}
   UNION ALL
-  SELECT 'TABLE' AS kind, name, 2 AS ord FROM sqlite_master
+  SELECT 'VIEW' AS kind, name, 2 AS ord FROM sqlite_master
+    WHERE type = 'view' AND substr(name, 1, 5) = '_sns_' AND ${USED_CONDITION}
+  UNION ALL
+  SELECT 'TABLE' AS kind, name, 3 AS ord FROM sqlite_master
     WHERE type = 'table' AND ${TABLE_CONDITION} AND ${USED_CONDITION}`
 
 /**
  * DB から同期の仕組みを取り除く `DROP` 文を、1行に1文ずつ返す `SELECT` 文。
  *
- * 結果は `BEGIN;`、トリガーの `DROP TRIGGER`、表の `DROP TABLE`、`COMMIT;` の順に並ぶ。
+ * 結果は `BEGIN;`、トリガーの `DROP TRIGGER`、ビューの `DROP VIEW`、表の `DROP TABLE`、`COMMIT;` の順に並ぶ。
  * このライブラリが使ったことのない DB では1行も返さない。
  * 取り除く対象の規則はこの文が正本で、{@link removeSync} も同じ条件で選ぶ。
  *
@@ -89,7 +92,7 @@ export const REMOVE_SYNC_QUERY = `SELECT stmt FROM (
          'DROP ' || kind || ' IF EXISTS "' || replace(name, '"', '""') || '";' AS stmt
     FROM (${TARGETS_SQL})
   UNION ALL
-  SELECT 3 AS ord, '' AS name, 'COMMIT;' AS stmt WHERE ${USED_CONDITION}
+  SELECT 4 AS ord, '' AS name, 'COMMIT;' AS stmt WHERE ${USED_CONDITION}
 ) ORDER BY ord, name`
 
 /**

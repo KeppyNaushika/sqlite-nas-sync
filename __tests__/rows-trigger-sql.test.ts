@@ -18,6 +18,7 @@ import { createRowsTables } from '../src/rows/schema'
 import {
   createRowsTriggers,
   maxTsSql,
+  allRowsTriggerNames,
   rowsTriggerNames,
   strongerSql,
 } from '../src/rows/triggers'
@@ -394,13 +395,16 @@ describe('0.21.0 で作った DB を setupSync で開くと、トリガーが置
       )
       const expected = currentTriggerSql()
       expect([...expected.keys()].sort()).toEqual(
-        [...rowsTriggerNames('notes')].sort()
+        [...allRowsTriggerNames('notes')].sort()
       )
 
       const old = new Database(dbPath, { readonly: true })
       const before = triggerSql(old)
       old.close()
-      expect([...before.keys()].sort()).toEqual([...expected.keys()].sort())
+      // 0.21.0 には REPLACE が消した行を記録する3本（§3.4.1）が無い
+      expect([...before.keys()].sort()).toEqual(
+        [...rowsTriggerNames('notes')].sort()
+      )
       for (const [name, sql] of before) expect(sql).not.toBe(expected.get(name))
 
       const sync = setupSync({
@@ -417,8 +421,12 @@ describe('0.21.0 で作った DB を setupSync で開くと、トリガーが置
       try {
         const after = triggerSql(db)
         expect(after).toEqual(expected)
+        // 変更を記録する4本は、0.21.0 の半分より小さい
         const size = (sqls: Map<string, string>) =>
-          [...sqls.values()].reduce((sum, sql) => sum + sql.length, 0)
+          rowsTriggerNames('notes').reduce(
+            (sum, name) => sum + (sqls.get(name) ?? '').length,
+            0
+          )
         expect(size(after) * 2).toBeLessThan(size(before))
 
         // 0.21.0 のトリガーが書いた行の版が残っている

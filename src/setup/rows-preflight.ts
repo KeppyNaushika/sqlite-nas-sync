@@ -115,6 +115,7 @@ const INTERNAL_TABLE_COLUMNS: ReadonlyMap<string, readonly string[]> = new Map([
   ['_sns_hidden', ['tableName', 'trueId', 'winnerId']],
   ['_sns_unplaceable', ['tableName', 'trueId']],
   ['_sns_rebuilding', ['onlyRow']],
+  ['_sns_replaced', ['tableName', 'recordKey', 'stamp']],
 ])
 
 /** 内部テーブルの名前なら、ライブラリがその表から読む列。そうでなければ `null`。 */

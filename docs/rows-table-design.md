@@ -215,7 +215,7 @@ _sns_ts := 次の3つのうち最も強いもの（§1.2.3 の順序）
 - P9: `instanceId` が重ならない
 - P10: WAL
 - P11: 主キーが1列
-- P12: アプリの表を書くすべての接続で `PRAGMA recursive_triggers = ON`
+- P12: 0.23.0 で廃止した。`REPLACE` が消した行は、`PRAGMA recursive_triggers` の設定によらず記録する（§3.4.1）
 - P13: アプリの列名が `_sns_` で始まらない
 - P14: 同期する表を親とする外部キーは、親の主キーを参照する。子が同期しない表でも同じ。列を書かない `REFERENCES parent` は主キーを指すので通す
 - P15: 同期する表の時刻列の値が ISO 8601 の文字列（§1.2.3 の群3）。`setupSync` が既存の行を確かめ、導入後はトリガーが `RAISE(ABORT)` で書き込みを止める
@@ -303,8 +303,9 @@ NAS の写しには、「他端末が読む」表だけを載せる（§4.1）�
 
 ### 3.4 トリガー
 
-同期する表ごとに4本作る。
+同期する表ごとに、変更を記録するトリガーを4本作る。
 INSERT、UPDATE が2本（主キーが変わる・変わらない）、BEFORE DELETE である。
+このほかに、`REPLACE` が消した行を記録するためのトリガーを3本作る（§3.4.1）。
 すべての `WHEN` に `GUARD` を入れ、本体の書き込みは `ON CONFLICT` の形で書く。
 `_changelog` は対象なしの `ON CONFLICT DO NOTHING` で書く。
 `TICK(t)` は本体の先頭に置く。
@@ -312,7 +313,6 @@ UPDATE で書かれなかった列は3分岐で決める。
 `NEW."c" IS NOT OLD."c" COLLATE BINARY` なら `NEW."c"`、`_sns_rows_*` に行があればその値、無ければ `OLD."c"` である。
 真の id と `_sns_rows_*` の行は、upsert の `FROM` 句で `LEFT JOIN` して1回だけ引く。
 1:1 の表で表示 id だけが変わる場合は削除の版を作らず、`_sns_shown` の書き換えは**本体の最後**に置く。
-`PRAGMA recursive_triggers = ON` が要る（P12）。
 
 DELETE の `_sns_ts` は、削除を実行した時刻・`_sns_rows_*` の `_sns_ts`・`_tombstone` の `_sns_ts` のうち最も強いもので、どれも無ければ `OLD` の時刻列に落ちる（原則2）。
 時刻列の値は群3 に限る（P15）ので、実行した時刻はいつも混ぜる。
@@ -327,10 +327,56 @@ BEFORE DELETE はさらに、`_sns_hidden` でその行の後ろに隠れてい�
 勝っている側の版の時刻は持ち込まない。
 隠れている行はアプリの表に無く、その DELETE トリガーは発火しないので、ここでまとめて書くしかない。
 
+#### 3.4.1 `REPLACE` が消した行
+
+`INSERT OR REPLACE`・`UPDATE OR REPLACE`・`ON CONFLICT REPLACE` の制約は、新しい行と主キーか `UNIQUE` で衝突する行を消してから書く。
+SQLite はこの削除で DELETE トリガーを、`PRAGMA recursive_triggers` が ON の接続でしか発火させない。
+0.22 までは、アプリの表を書くすべての接続にこの設定を求めていた（P12）。
+設定は接続ごとで、起動時に確かめられないので、ORM や sqlite3 CLI の接続で書かれると削除が黙って失われた。
+0.23.0 からは、設定によらずに記録する。
+
+| 部品                       | いつ                        | 何をするか                                                                                                                                        |
+| -------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `_sns_before_insert_<t>`   | BEFORE INSERT               | `_sns_replaced` のその表の行を消し、新しい行と衝突する行の主キーと時刻列を控える                                                                  |
+| `_sns_before_update_<t>`   | BEFORE UPDATE               | 同じ。ただし書き換える行そのものは控えない                                                                                                        |
+| BEFORE DELETE              | BEFORE DELETE               | 本体の最後で、消す行の控えを消す                                                                                                                  |
+| INSERT と UPDATE の3本     | AFTER                       | 本体の先頭で、控えのうち消えた行を、ビュー `_sns_replaced_<t>` から消す。新しい行と主キーが同じ行は、同じ主キーの行が表にあっても消えたものとする |
+| `_sns_record_replaced_<t>` | INSTEAD OF DELETE（ビュー） | BEFORE DELETE と同じ本体で、削除の版を書く                                                                                                        |
+
+設定が ON の接続では、置き換えの削除で BEFORE DELETE が発火して控えを消すので、AFTER のトリガーは何もしない。
+OFF の接続では控えが残るので、AFTER のトリガーが同じ本体で記録する。
+どちらでも、削除の版は行の版より先に書かれる。
+文が `REPLACE` でなければ、衝突した文は失敗するか（ABORT など）行を書かない（IGNORE）。
+どちらも AFTER のトリガーは発火しないので、控えは記録されずに残り、その表への次の書き込みの BEFORE のトリガーが消す。
+`ON CONFLICT DO UPDATE` の更新は BEFORE UPDATE を通るので、INSERT のときの控えは使われない。
+
+衝突する行は、一意の索引ごとに、表の行で計算した索引の項と、`NEW` で計算した同じ項を `=` で比べて引く。
+照合順序は `PRAGMA index_xinfo` の値を表の行の側に明示する。
+式の索引の式と部分索引の条件は `CREATE INDEX` の文から字句で取り出し、列の参照を `<t>."c"` と `NEW."c"` に書き換える（`src/rows/replaced.ts`）。
+部分索引では、両方の行が条件を満たすときだけ衝突とする。
+NULL を含む項は `=` が真にならないので、`UNIQUE` が NULL を重複とみなさないことと合う。
+rowid を持つ表では rowid の衝突も見る。
+`NEW.rowid` は rowid を指定しない INSERT の BEFORE では -1 なので、余分な行を控えることはあるが、その行は消えないので記録されない。
+列の参照をすべて `<t>."c"` と `NEW."c"` の形にするのは、`ALTER TABLE … RENAME COLUMN` がトリガーの中の参照を正しく書き換えられるようにするためである。
+
+`setupSync` のあとに足した一意の索引は、次の `setupSync` がトリガーを作り直すまで見ない。
+その間にその索引の衝突で消えた行は、設定が ON の接続でしか記録されない。
+
+この方式を採ったときの試験（issue #45）:
+
+| 試したこと                                                           | 結果                                                                                                                                                                    |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ON と OFF で同じ操作をして、記録を比べる                             | 主キー、`UNIQUE`、両方、複数行、`ON CONFLICT REPLACE` の制約、`UPDATE OR REPLACE`、主キーの付け替えで一致した（`__tests__/replace-without-recursive-triggers.test.ts`） |
+| `INSERT OR IGNORE` と `ON CONFLICT DO UPDATE`                        | 消していない行を記録しない                                                                                                                                              |
+| 統合で後ろに隠れている主キー、`ON DELETE` で消える子行               | ON と同じに記録する。自分の表を指す外部キーの連鎖でも二重に記録しない                                                                                                   |
+| 部分索引、式の索引、照合順序のある `UNIQUE`、生成列、`WITHOUT ROWID` | 一致した                                                                                                                                                                |
+| 書き込みの時間（Intel N100 の Windows、1行、µs）                     | `INSERT` 72 → 85、`UPDATE` 105 → 120、`INSERT OR REPLACE` 208 → 233（設定が ON の接続）。OFF の接続の `INSERT OR REPLACE` は 250                                        |
+
 ### 3.5 補助の表
 
 `_sns_shown(tableName, trueId, shownId)` は主キーが `(tableName, trueId)` で、`(tableName, shownId)` に UNIQUE 索引を張る。
 `_sns_hidden(tableName, trueId, winnerId)`、`_sns_unplaceable(tableName, trueId, reason, causeTable, causeId)`、`_sns_dirty(tableName)`。
+`_sns_replaced(tableName, recordKey, stamp)` は `REPLACE` が消した行の控えで、1つの文の BEFORE と AFTER のトリガーの間だけ使う（§3.4.1）。
 `_sns_shown`・`_sns_hidden`・`_sns_unplaceable` は作り直しの**出力**である。
 `_sns_unplaceable` の `causeTable` / `causeId` は、親が削除されているので置かない行の大元の削除で、それ以外の置かない行では NULL である。
 0.20.0 の DB にはこの2列が無いので、`setupSync` が `ALTER TABLE … ADD COLUMN` で足す。
