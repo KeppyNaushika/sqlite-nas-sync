@@ -155,11 +155,6 @@ export function migrateToRows(
     warnings: [],
   }
 
-  // `PRAGMA recursive_triggers` は接続の設定であってスキーマではないので、
-  // トランザクションの外で立てておく（`createRowsTriggers` も立てるが、
-  // 途中で落ちたときに中途半端な設定を残さないため先に済ませる）
-  db.pragma('recursive_triggers = ON')
-
   const run = db.transaction(() => {
     // 下の 2 が `_changelog` を作り直すと `sqlite_sequence` の値は残っている最大の id まで下がるので、作り直す前の値を覚えておく。
     // 相手の読み位置はこの値まで進んでいることがある
@@ -399,6 +394,7 @@ const TABLE_NAME_KEYED: readonly string[] = [
   '_sns_shown',
   '_sns_hidden',
   '_sns_unplaceable',
+  '_sns_replaced',
 ]
 
 /**

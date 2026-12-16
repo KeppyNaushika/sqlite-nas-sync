@@ -20,7 +20,7 @@ import {
   ensureClockRow,
   rowsTableName,
 } from '../src/rows/schema'
-import { createRowsTriggers, rowsTriggerNames } from '../src/rows/triggers'
+import { allRowsTriggerNames, createRowsTriggers } from '../src/rows/triggers'
 
 const INSTANCE = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
@@ -224,10 +224,11 @@ describe('createRowsTables —— 表の形（§3.1・§3.2）', () => {
             .all() as { name: string }[]
         ).map((row) => row.name)
       )
-      expect([...rowsTriggerNames('notes')].every((n) => triggers.has(n))).toBe(
-        true
-      )
-      expect(triggers.size).toBe(4)
+      expect(
+        [...allRowsTriggerNames('notes')].every((n) => triggers.has(n))
+      ).toBe(true)
+      // 変更を記録する4本と、REPLACE が消した行を記録する3本（§3.4.1）
+      expect(triggers.size).toBe(7)
     } finally {
       db.close()
     }

@@ -1,7 +1,8 @@
 /**
  * 案A のトリガー（設計書 `docs/rows-table-design.md` §3.3・§3.4）。
  *
- * 同期する表ごとに**4本**作る。
+ * 同期する表ごとに、変更を記録するトリガーを**4本**作る。このほかに、`REPLACE` が消した行を
+ * 記録するためのトリガーを3本と、ビューを1つ作る（§3.4.1。`src/rows/replaced.ts`）。
  *
  * | トリガー | いつ | 何をするか |
  * | --- | --- | --- |
@@ -49,6 +50,11 @@ import {
 } from './schema'
 import { TIME_GROUP, timeGroupSql } from './versions'
 import { hasTextAffinity, keyInSql, keyMatchSql } from './key-lookup'
+import {
+  REPLACED_TABLE,
+  conflictingKeysSql,
+  replacedViewName,
+} from './replaced'
 
 /* ------------------------------------------------------------------ *
  * §3.3 生成に使う式
@@ -135,6 +141,10 @@ interface TableParts {
   primaryKey: RowsColumn
   /** 時刻列。その表に無ければ null */
   timestampColumn: string | null
+  /** 新しい行と衝突する行の主キーを返す文（{@link conflictingKeysSql}） */
+  conflicts: string
+  /** 同じ。ただし書き換える行（`OLD`）を除く */
+  conflictsExceptOld: string
 }
 
 function readParts(db: Database.Database, table: RowsTableSpec): TableParts {
@@ -148,14 +158,22 @@ function readParts(db: Database.Database, table: RowsTableSpec): TableParts {
   // 名前は宣言どおりの綴りで持つ（SQL ではどちらの綴りでも同じ列だが、
   // トリガーの失敗の文面に出るので、利用者が表に書いた綴りに揃える）
   const timestamp = all.find((column) => isSameIdentifier(column.name, wanted))
+  const primaryKey = primaryKeyColumn(db, table.name)
   return {
     name: table.name,
     literal: quoteLiteral(table.name),
     quoted: escapeIdentifier(table.name),
     rows: escapeIdentifier(rowsTableName(table.name)),
     columns,
-    primaryKey: primaryKeyColumn(db, table.name),
+    primaryKey,
     timestampColumn: timestamp === undefined ? null : timestamp.name,
+    conflicts: conflictingKeysSql(db, table.name, primaryKey.name, null),
+    conflictsExceptOld: conflictingKeysSql(
+      db,
+      table.name,
+      primaryKey.name,
+      `OLD.${escapeIdentifier(primaryKey.name)}`
+    ),
   }
 }
 
@@ -563,6 +581,96 @@ function dirtySql(parts: TableParts): string {
 }
 
 /* ------------------------------------------------------------------ *
+ * REPLACE が消した行（設計書 §3.4.1。src/rows/replaced.ts）
+ * ------------------------------------------------------------------ */
+
+/** 控えの表から、この表の行を消す。 */
+function clearReplacedSql(parts: TableParts): string {
+  return `DELETE FROM "${REPLACED_TABLE}" WHERE "tableName" = ${parts.literal};`
+}
+
+/**
+ * 衝突する行を控える（BEFORE INSERT と BEFORE UPDATE の本体）。
+ *
+ * 先にこの表の控えを空にする。前の文が衝突で失敗したり行を書かなかったりすると控えが残るが、
+ * その控えはここで消えるので、別の文の AFTER のトリガーが読むことはない。
+ */
+function stashReplacedSql(parts: TableParts, conflicts: string): string {
+  const pk = `${parts.quoted}.${escapeIdentifier(parts.primaryKey.name)}`
+  const stamp =
+    parts.timestampColumn === null
+      ? 'NULL'
+      : `${parts.quoted}.${escapeIdentifier(parts.timestampColumn)}`
+  return `${clearReplacedSql(parts)}
+      INSERT INTO "${REPLACED_TABLE}" ("tableName", "recordKey", "stamp")
+       SELECT ${parts.literal}, ${pk}, ${stamp} FROM ${parts.quoted}
+       WHERE ${pk} IN (${conflicts});`
+}
+
+/**
+ * 控えに残っている行のうち、消えた行を削除として記録する（AFTER INSERT と AFTER UPDATE の先頭）。
+ *
+ * ビューから消すと、INSTEAD OF のトリガーが削除のトリガーと同じ本体で削除の版を書く。
+ * 新しい行と主キーが同じ行は、表に同じ主キーの行があっても、置き換えで一度消えている。
+ * 主キーの照合順序が BINARY でなくても行を取り違えないよう、主キーは BINARY で比べる。
+ *
+ * 設定が ON の接続では、置き換えの削除で削除のトリガーが発火して控えを消すので、ここでは何も起きない。
+ * 書き込みの記録より先に置くのは、設定が ON のときの順（削除のトリガーが先）と合わせるためである。
+ */
+function recordReplacedSql(parts: TableParts): string {
+  const view = escapeIdentifier(replacedViewName(parts.name))
+  const key = escapeIdentifier(parts.primaryKey.name)
+  return `DELETE FROM ${view}
+       WHERE ${view}.${key} = NEW.${key} COLLATE BINARY
+          OR NOT EXISTS (SELECT 1 FROM ${parts.quoted} AS "_sns_now"
+               WHERE "_sns_now".${key} = ${view}.${key}
+                 AND "_sns_now".${key} = ${view}.${key} COLLATE BINARY);`
+}
+
+/** 控えの表を、この表の列の名前で見せるビュー。 */
+function replacedViewSql(parts: TableParts): string {
+  const columns = [
+    `"recordKey" AS ${escapeIdentifier(parts.primaryKey.name)}`,
+    ...(parts.timestampColumn === null
+      ? []
+      : [`"stamp" AS ${escapeIdentifier(parts.timestampColumn)}`]),
+  ]
+  return `CREATE VIEW ${escapeIdentifier(replacedViewName(parts.name))} AS
+    SELECT ${columns.join(', ')} FROM "${REPLACED_TABLE}"
+    WHERE "tableName" = ${parts.literal}`
+}
+
+/** BEFORE INSERT。 */
+function beforeInsertTrigger(parts: TableParts): string {
+  return `CREATE TRIGGER ${escapeIdentifier(`_sns_before_insert_${parts.name}`)}
+    BEFORE INSERT ON ${parts.quoted} FOR EACH ROW
+    WHEN ${GUARD}
+    BEGIN
+      ${stashReplacedSql(parts, parts.conflicts)}
+    END`
+}
+
+/** BEFORE UPDATE。書き換える行そのものは控えない。 */
+function beforeUpdateTrigger(parts: TableParts): string {
+  return `CREATE TRIGGER ${escapeIdentifier(`_sns_before_update_${parts.name}`)}
+    BEFORE UPDATE ON ${parts.quoted} FOR EACH ROW
+    WHEN ${GUARD}
+    BEGIN
+      ${stashReplacedSql(parts, parts.conflictsExceptOld)}
+    END`
+}
+
+/** INSTEAD OF DELETE（ビュー）。削除のトリガーと同じ本体。 */
+function recordReplacedTrigger(parts: TableParts): string {
+  return `CREATE TRIGGER ${escapeIdentifier(`_sns_record_replaced_${parts.name}`)}
+    INSTEAD OF DELETE ON ${escapeIdentifier(replacedViewName(parts.name))} FOR EACH ROW
+    WHEN ${GUARD}
+    BEGIN
+      ${deleteBodySql(parts)}
+    END`
+}
+
+/* ------------------------------------------------------------------ *
  * 4本のトリガー
  * ------------------------------------------------------------------ */
 
@@ -585,6 +693,7 @@ function insertTrigger(parts: TableParts): string {
     WHEN ${GUARD}
     BEGIN
       ${timestampCheckSql(parts)}
+      ${recordReplacedSql(parts)}
       ${tickSql(parts)}
       ${upsertRowSql(parts, values, rowTsSql(parts, 'NEW', rowsValueSql(parts, VERSION_COLUMNS.ts, trueId), keyText))}
       ${changelogSql(parts, keyText, 'INSERT', null)}
@@ -633,6 +742,7 @@ function updateSameTrigger(parts: TableParts): string {
     WHEN NEW.${pk} IS OLD.${pk} AND ${GUARD}
     BEGIN
       ${timestampCheckSql(parts)}
+      ${recordReplacedSql(parts)}
       ${tickSql(parts)}
       ${upsertRowSql(parts, values, ts, from)}
       ${changelogSql(parts, keyTextSql(parts, 'NEW'), 'UPDATE', null)}
@@ -690,6 +800,7 @@ function updateMoveTrigger(parts: TableParts): string {
     WHEN NEW.${pk} IS NOT OLD.${pk} AND ${GUARD}
     BEGIN
       ${timestampCheckSql(parts)}
+      ${recordReplacedSql(parts)}
       ${tickSql(parts)}
       ${upsertTombstoneSql(parts, oldKeyText, deleteTsSql(parts, oldTrueId, oldKeyText), moved)}
       DELETE FROM ${parts.rows}
@@ -719,6 +830,21 @@ function updateMoveTrigger(parts: TableParts): string {
  * `ON DELETE` の連鎖が走る前に自分の版を確定させたい。
  */
 function deleteTrigger(parts: TableParts): string {
+  return `CREATE TRIGGER ${escapeIdentifier(`_sns_before_delete_${parts.name}`)}
+    BEFORE DELETE ON ${parts.quoted} FOR EACH ROW
+    WHEN ${GUARD}
+    BEGIN
+      ${deleteBodySql(parts)}
+    END`
+}
+
+/**
+ * 削除の本体（削除のトリガーと、REPLACE が消した行の INSTEAD OF のトリガーが使う）。
+ *
+ * 最後に、消す行の控え（{@link stashReplacedSql}）を消す。`REPLACE` が消した行で
+ * このトリガーが発火したなら、AFTER のトリガーがもう一度記録してはならない。
+ */
+function deleteBodySql(parts: TableParts): string {
   const trueId = trueIdSql(parts, 'OLD')
   const keyText = keyTextSql(parts, 'OLD')
   const ts = deleteTsSql(parts, trueId, keyText)
@@ -732,11 +858,7 @@ function deleteTrigger(parts: TableParts): string {
     lamport: `${parts.rows}.${escapeIdentifier(VERSION_COLUMNS.lamport)}`,
     instance: `${parts.rows}.${escapeIdentifier(VERSION_COLUMNS.instance)}`,
   }
-  return `CREATE TRIGGER ${escapeIdentifier(`_sns_before_delete_${parts.name}`)}
-    BEFORE DELETE ON ${parts.quoted} FOR EACH ROW
-    WHEN ${GUARD}
-    BEGIN
-      ${tickSql(parts)}
+  return `${tickSql(parts)}
       ${upsertTombstoneSql(parts, keyText, ts, null)}
       ${mergedTombstoneSql(parts, keyText)}
       DELETE FROM ${parts.rows}
@@ -749,14 +871,16 @@ function deleteTrigger(parts: TableParts): string {
       ${changelogSql(parts, keyText, 'DELETE', null)}
       ${mergedChangelogSql(parts, keyText)}
       ${dirtySql(parts)}
-    END`
+      DELETE FROM "${REPLACED_TABLE}"
+       WHERE "tableName" = ${parts.literal}
+         AND "recordKey" = OLD.${escapeIdentifier(parts.primaryKey.name)} COLLATE BINARY;`
 }
 
 /* ------------------------------------------------------------------ *
  * 作る・落とす
  * ------------------------------------------------------------------ */
 
-/** 1つの表に付く4本のトリガーの名前。 */
+/** 1つの表に付く、変更を記録する4本のトリガーの名前。 */
 export function rowsTriggerNames(table: string): string[] {
   return [
     `_sns_after_insert_${table}`,
@@ -766,54 +890,100 @@ export function rowsTriggerNames(table: string): string[] {
   ]
 }
 
-/** 1つの表に付く4本のトリガーの SQL（{@link rowsTriggerNames} と同じ順）。 */
-function rowsTriggerSql(db: Database.Database, table: RowsTableSpec): string[] {
-  const parts = readParts(db, table)
+/**
+ * 1つの表に付く、`REPLACE` が消した行を記録するための3本のトリガーの名前（§3.4.1）。
+ *
+ * 最後の1本はビュー `_sns_replaced_<表>` に付く。
+ */
+export function replacedTriggerNames(table: string): string[] {
+  return [
+    `_sns_before_insert_${table}`,
+    `_sns_before_update_${table}`,
+    `_sns_record_replaced_${table}`,
+  ]
+}
+
+/** 1つの表に付くすべてのトリガーの名前（{@link rowsTriggerNames} と {@link replacedTriggerNames}）。 */
+export function allRowsTriggerNames(table: string): string[] {
+  return [...rowsTriggerNames(table), ...replacedTriggerNames(table)]
+}
+
+/** 1つの表に付くトリガーの SQL（{@link allRowsTriggerNames} と同じ順）。 */
+function rowsTriggerSql(parts: TableParts): string[] {
   return [
     insertTrigger(parts),
     updateSameTrigger(parts),
     updateMoveTrigger(parts),
     deleteTrigger(parts),
+    beforeInsertTrigger(parts),
+    beforeUpdateTrigger(parts),
+    recordReplacedTrigger(parts),
   ]
+}
+
+/**
+ * いまある定義と違うときだけ、落として作り直す。
+ *
+ * 名前は大文字と小文字を区別せずに引く。表を作り直すとトリガーは表と一緒に消えるが、
+ * ビューは残るので、表名の綴りだけを変えて作り直した表では古い綴りのビューが見つかる。
+ */
+function replaceObject(
+  db: Database.Database,
+  type: 'trigger' | 'view',
+  name: string,
+  statement: string
+): void {
+  const current = db
+    .prepare(
+      `SELECT name, sql FROM sqlite_master WHERE type = ? AND name = ? COLLATE NOCASE`
+    )
+    .get(type, name) as { name: string; sql: string | null } | undefined
+  if (current !== undefined && current.sql === statement) return
+  if (current !== undefined) {
+    db.exec(
+      `DROP ${type === 'trigger' ? 'TRIGGER' : 'VIEW'} ${escapeIdentifier(current.name)}`
+    )
+  }
+  db.exec(statement)
 }
 
 /**
  * 同期する表にトリガーを作る（冪等）。
  *
- * **`CREATE TRIGGER IF NOT EXISTS` では足りない。** トリガーの中身は表の列に
- * 依るので、列が増えた DB では古い定義が残ったまま動き続ける。いま在るものと
+ * **`CREATE TRIGGER IF NOT EXISTS` では足りない。** トリガーの中身は表の列と一意の索引に
+ * 依るので、列や索引が変わった DB では古い定義が残ったまま動き続ける。いま在るものと
  * 見比べて、**違うときだけ**落として作り直す（同じなら DB は動かない）。
  *
- * あわせて `PRAGMA recursive_triggers` を立てる。既定では **`INSERT OR REPLACE` が
- * 消した行の DELETE トリガーが発火しない**ので、設計書 §2 の R0
- * （アプリの接続で起きた変化は原因によらずすべて事実になる）が破れる。
- * これは接続ごとの設定なので、アプリが開き直したら立て直す必要がある。
+ * `REPLACE` が消した行の記録（§3.4.1）に使う控えの表と、表ごとのビューもここで作る。
+ * ビューを作り直すと、そこに付いたトリガーも消えるので、ビューを先に扱う。
  */
 export function createRowsTriggers(
   db: Database.Database,
   tables: RowsTableSpec[]
 ): void {
-  db.pragma('recursive_triggers = ON')
+  db.exec(`CREATE TABLE IF NOT EXISTS "${REPLACED_TABLE}" (
+    "tableName" TEXT NOT NULL,
+    "recordKey",
+    "stamp"
+  )`)
   for (const table of tables) {
-    const names = rowsTriggerNames(table.name)
-    const statements = rowsTriggerSql(db, table)
+    const parts = readParts(db, table)
+    replaceObject(
+      db,
+      'view',
+      replacedViewName(table.name),
+      replacedViewSql(parts)
+    )
+    const names = allRowsTriggerNames(table.name)
+    const statements = rowsTriggerSql(parts)
     for (let at = 0; at < names.length; at += 1) {
-      const current = db
-        .prepare(
-          `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`
-        )
-        .get(names[at]) as { sql: string | null } | undefined
-      if (current !== undefined && current.sql === statements[at]) continue
-      if (current !== undefined) {
-        db.exec(`DROP TRIGGER ${escapeIdentifier(names[at])}`)
-      }
-      db.exec(statements[at])
+      replaceObject(db, 'trigger', names[at], statements[at])
     }
   }
 }
 
 /**
- * 同期する表からトリガーを落とす。
+ * 同期する表からトリガーと、`REPLACE` が消した行のビューを落とす。
  *
  * 移行で列の増減があった表のトリガーを、作り直す前に落とすために使う（`src/rows/migrate.ts`）。
  */
@@ -822,8 +992,11 @@ export function dropRowsTriggers(
   tables: RowsTableSpec[]
 ): void {
   for (const table of tables) {
-    for (const name of rowsTriggerNames(table.name)) {
+    for (const name of allRowsTriggerNames(table.name)) {
       db.exec(`DROP TRIGGER IF EXISTS ${escapeIdentifier(name)}`)
     }
+    db.exec(
+      `DROP VIEW IF EXISTS ${escapeIdentifier(replacedViewName(table.name))}`
+    )
   }
 }
