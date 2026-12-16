@@ -41,6 +41,8 @@
  */
 import Database from 'better-sqlite3'
 import {
+  ConsolidateConfig,
+  ConsolidateResult,
   SyncConfig,
   SyncInstance,
   SyncResult,
@@ -62,6 +64,7 @@ import { RowsSyncRuntime, performSync } from './sync'
 import { createIdleMemory } from './sync/idle'
 import { createSyncWorker } from './worker-host'
 import { warning } from './warnings'
+import { removeSyncFrom } from './teardown'
 
 /** {@link prepareDatabase} の結果。 */
 interface PreparedDatabase {
@@ -418,11 +421,61 @@ export function setupSync(config: SyncConfig): SyncInstance {
 // 公開API: テーブル自動検出
 export { discoverTables } from './validator'
 
+/**
+ * NAS 上の全部のコピーを、同期に参加しない1つの DB にまとめる。
+ *
+ * `dbPath` の DB に対して {@link setupSync} と同じ準備（前提の確認・移行・トリガーの取り付け）をし、
+ * NAS 上の全部のコピーを読み位置によらず取り込んで、ユーザーテーブルへ反映する。
+ * まとめ先の DB にあった行も、1つのクライアントの内容としてまとめる。
+ *
+ * - 自分のコピーを NAS に置かない。NAS には何も書かない
+ * - 復元の検出と `clientId` の取り合いの確認は行わない
+ * - スキーマのバージョンが違うコピーは取り込まず、`skippedRemotes` に返す
+ * - `removeSyncTables` が真なら、最後に {@link removeSync} と同じものを取り除く
+ *
+ * まとめている間、他のクライアントは動いていてよい。結果は、その時点で読めたコピーの内容である。
+ * まとめた DB を同期に参加させるときは、既存のどのクライアントとも違う `clientId` を使うこと。
+ *
+ * @throws {@link setupSync} と同じ場合と、`nasPath` のフォルダが無い場合
+ */
+export async function consolidate(
+  config: ConsolidateConfig
+): Promise<ConsolidateResult> {
+  const { removeSyncTables = false, ...rest } = config
+  // どのコピーの名前（`client-<id>.sqlite`）とも一致しない id。自分のコピーとして除くものが無い
+  const syncConfig: SyncConfig = { ...rest, clientId: '' }
+  const primaryKey = config.primaryKey ?? DEFAULTS.primaryKey
+  const db = new Database(config.dbPath)
+  try {
+    const { tables, setupWarnings, instanceId, resolvedConfig } =
+      prepareDatabase(db, syncConfig, primaryKey)
+    const result = await performSync(db, resolvedConfig, tables, {
+      rebuild: createRebuildState(),
+      instanceId,
+      consolidate: true,
+    })
+    result.warnings.unshift(...setupWarnings)
+    // 反映が見送られたか失敗したなら、ユーザーテーブルはまだ全部を写していない。
+    // ここで取り除くと、内部テーブルにしか無い版を失う
+    const applied = !result.warnings.some(
+      (entry) =>
+        entry.code === 'rebuildDeferred' || entry.code === 'rebuildFailed'
+    )
+    const removedSyncTables = removeSyncTables && applied
+    if (removedSyncTables) removeSyncFrom(db)
+    return { ...result, removedSyncTables }
+  } finally {
+    db.close()
+  }
+}
+
 // 公開API: 同期の仕組みを取り除く
 export { REMOVE_SYNC_QUERY, removeSync } from './teardown'
 
 // 公開型のre-export
 export type {
+  ConsolidateConfig,
+  ConsolidateResult,
   TableConfig,
   TableOptions,
   DiscoverOptions,

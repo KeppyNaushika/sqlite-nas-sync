@@ -110,21 +110,29 @@ export const REMOVE_SYNC_QUERY = `SELECT stmt FROM (
  * 同期に戻すなら、別の `clientId` を使うか、別の `nasPath` で始めること。
  *
  * @param dbPath 取り除く DB のパス
- * @returns 取り除いたトリガーと表の名前（トリガーが先）。何も無ければ空の配列
+ * @returns 取り除いたトリガー・ビュー・表の名前（この順）。何も無ければ空の配列
  */
 export function removeSync(dbPath: string): string[] {
   const db = new Database(dbPath)
   try {
-    const targets = db
-      .prepare<[], { kind: string; name: string }>(
-        `SELECT kind, name FROM (${TARGETS_SQL}) ORDER BY ord, name`
-      )
-      .all()
-    if (targets.length === 0) return []
-    const script = db.prepare<[], string>(REMOVE_SYNC_QUERY).pluck().all()
-    db.exec(script.join('\n'))
-    return targets.map((target) => target.name)
+    return removeSyncFrom(db)
   } finally {
     db.close()
   }
+}
+
+/**
+ * 開いている接続の DB から同期の仕組みを取り除く（{@link removeSync} と `consolidate` が使う）。
+ * @internal
+ */
+export function removeSyncFrom(db: Database.Database): string[] {
+  const targets = db
+    .prepare<[], { kind: string; name: string }>(
+      `SELECT kind, name FROM (${TARGETS_SQL}) ORDER BY ord, name`
+    )
+    .all()
+  if (targets.length === 0) return []
+  const script = db.prepare<[], string>(REMOVE_SYNC_QUERY).pluck().all()
+  db.exec(script.join('\n'))
+  return targets.map((target) => target.name)
 }

@@ -271,6 +271,37 @@ sqlite3 local.sqlite "$REMOVE_SYNC_QUERY" | sqlite3 local.sqlite
 - 動いている `SyncInstance` は取り除いたものを作り直すので、先に `close()` してください。
 - 取り除いた DB で、同じ `nasPath` に同じ `clientId` のまま `setupSync` し直すと、バックアップから戻した DB として警告が出ます。同期に戻すなら、別の `clientId` を使うか、別の `nasPath` で始めてください。
 
+### `consolidate(config: ConsolidateConfig): Promise<ConsolidateResult>`
+
+NAS 上の全部のコピーを、同期に参加しない1つの DB にまとめます。運用の切り替えや、全部のクライアントの内容を合わせたバックアップに使います。
+
+```typescript
+import { consolidate } from 'sqlite-nas-sync'
+
+const result = await consolidate({
+  dbPath: './merged.sqlite', // まとめ先。アプリのテーブルを作っておく
+  nasPath: '/mnt/nas/shared-db/',
+  removeSyncTables: true,
+})
+for (const warning of result.warnings) console.warn(warning.message)
+```
+
+`ConsolidateConfig` は `SyncConfig` から `clientId`、`clientLabel`、`intervalMs`、`suppressIdleSync` を除き、次の欄を足したものです。
+
+| 欄                 | 型        | 既定値  | 意味                                                                                                                    |
+| ------------------ | --------- | ------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `removeSyncTables` | `boolean` | `false` | まとめ終えたあとに、`removeSync` と同じものを取り除くか。ユーザーテーブルへの反映が見送られたか失敗した回は取り除かない |
+
+`ConsolidateResult` は `SyncResult` に、同期の仕組みを取り除いたかを表す `removedSyncTables: boolean` を足したものです。
+
+- まとめ先の DB には、`setupSync` と同じ準備をします。前提も同じで、守られていなければ例外を投げます。まとめ先のテーブルは、コピーを書いたクライアントと同じスキーマにしてください。スキーマのバージョンが違うコピーは取り込まず、`skippedRemotes` に返します。
+- まとめ先の DB にあった行も、1つのクライアントの内容としてまとめます。
+- NAS には何も書きません。自分のコピーも置きません。`nasPath` のフォルダが無いときは例外を投げます。
+- まとめている間、他のクライアントは動いていて構いません。結果は、その時点で読めたコピーの内容です。
+- まとめるには Node が要ります。
+- `unplaceable` の警告や `parentDeleted` に出た行は、ユーザーテーブルに入っていません。`removeSyncTables` で取り除くと、それらの行は残りません。
+- まとめた DB を新しいクライアントとして同期に参加させるときは、既存のどのクライアントとも違う `clientId` を使ってください。
+
 ### `SyncInstance`
 
 `setupSync` が返すオブジェクトです。

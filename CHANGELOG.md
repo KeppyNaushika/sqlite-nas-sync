@@ -9,6 +9,8 @@
 
 ### 追加
 
+- **`consolidate()` を足しました。** NAS 上の全部のコピーを、同期に参加しない1つの DB にまとめます。自分のコピーを NAS に置かず、読み位置によらず全部のコピーを読みます。`removeSyncTables: true` を渡すと、まとめたあとに同期の仕組みを取り除きます。
+
 - **`REMOVE_SYNC_QUERY` を足しました。** `removeSync` が取り除くトリガーと表を、sqlite3 CLI でも取り除けるようにするための `SELECT` 文です。結果の `DROP` 文を同じ DB へ流すと、`removeSync` と同じものが取り除かれます。`removeSync` も同じ文で選ぶので、規則は1か所にあります。取り除く対象の名前の規則を README に載せ、公開の契約にしました。
 
 - **`SyncInstance.setIntervalMs(ms)` と、`start()` の `initialDelayMs` を足しました。** 定期同期の間隔を、インスタンスを作り直さずに変えられます。最初の同期までの待ちも指定できます。省略すると、これまでどおり間隔と同じだけ待ちます。
