@@ -251,11 +251,10 @@ export interface SyncConfig {
  * {@link SyncConfig} から、同期に参加するための `clientId`・`clientLabel`・`intervalMs`・
  * `suppressIdleSync` を除き、`removeSyncTables` を足したもの。
  */
-export interface ConsolidateConfig
-  extends Omit<
-    SyncConfig,
-    'clientId' | 'clientLabel' | 'intervalMs' | 'suppressIdleSync'
-  > {
+export interface ConsolidateConfig extends Omit<
+  SyncConfig,
+  'clientId' | 'clientLabel' | 'intervalMs' | 'suppressIdleSync'
+> {
   /**
    * まとめ終えたあとに、まとめ先の DB から同期の仕組みを取り除くか（`removeSync` と同じ）。
    *
@@ -271,6 +270,62 @@ export interface ConsolidateConfig
 export interface ConsolidateResult extends SyncResult {
   /** 同期の仕組みを取り除いたか */
   removedSyncTables: boolean
+}
+
+/** {@link readRows} の設定。 */
+export interface ReadRowsOptions {
+  /** NAS 上の共有ディレクトリ。そこにある全部のコピーを読む */
+  nasPath: string
+  /** あわせて読む手元の DB のパス。読み取り専用で開く */
+  localDbPaths?: string[]
+  /** 読む表の名前 */
+  table: string
+  /** 読む列。省略するとすべての列 */
+  columns?: string[]
+}
+
+/** {@link readRows} が読もうとしたソース1つ。 */
+export interface ReadRowsSource {
+  /** NAS 上のコピーか手元の DB のパス */
+  path: string
+  /** NAS 上のコピーなら、ファイル名から取った `clientId`。手元の DB なら `null` */
+  clientId: string | null
+  /** 読めたか */
+  ok: boolean
+  /** 読めなかった理由 */
+  error?: string
+}
+
+/** あるソースにある、主キー1つの版。 */
+export interface ReadRowsVersion {
+  /** 主キーの値 */
+  id: string
+  /** 列の名前から値への対応。削除の版では空 */
+  values: Record<string, unknown>
+  /** 削除の版か */
+  deleted: boolean
+  /** ソースのパス（{@link ReadRowsSource.path}） */
+  source: string
+}
+
+/** 全部のソースを併合したときに、主キー1つについて勝つ版。 */
+export interface ReadRowsLatest {
+  /** 主キーの値 */
+  id: string
+  /** 列の名前から値への対応。削除の版では空 */
+  values: Record<string, unknown>
+  /** 削除の版か */
+  deleted: boolean
+}
+
+/** {@link readRows} の結果。 */
+export interface ReadRowsResult {
+  /** 読もうとしたソース */
+  sources: ReadRowsSource[]
+  /** ソースごとの、主キーごとの版 */
+  rows: ReadRowsVersion[]
+  /** 全部のソースを併合したときに、主キーごとに勝つ版。主キーの順 */
+  latest: ReadRowsLatest[]
 }
 
 /**

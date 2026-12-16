@@ -302,6 +302,50 @@ for (const warning of result.warnings) console.warn(warning.message)
 - `unplaceable` の警告や `parentDeleted` に出た行は、ユーザーテーブルに入っていません。`removeSyncTables` で取り除くと、それらの行は残りません。
 - まとめた DB を新しいクライアントとして同期に参加させるときは、既存のどのクライアントとも違う `clientId` を使ってください。
 
+### `readRows(options: ReadRowsOptions): Promise<ReadRowsResult>`
+
+NAS 上の全部のコピーと、指定した手元の DB から、1つのテーブルの行を読みます。まだ取り込んでいない他のクライアントの行や、削除された行も含めて、どのクライアントでも使われていないものを判断したいときに使います。
+
+```typescript
+import { readRows } from 'sqlite-nas-sync'
+
+const result = await readRows({
+  nasPath: '/mnt/nas/shared-db/',
+  localDbPaths: ['./data/local.sqlite'],
+  table: 'Attachment',
+  columns: ['id', 'filePath'],
+})
+if (result.sources.every((source) => source.ok)) {
+  const used = new Set(
+    result.latest
+      .filter((row) => !row.deleted)
+      .map((row) => row.values.filePath)
+  )
+}
+```
+
+| 欄             | 型         | 意味                                         |
+| -------------- | ---------- | -------------------------------------------- |
+| `nasPath`      | `string`   | NAS 上の共有ディレクトリ。全部のコピーを読む |
+| `localDbPaths` | `string[]` | あわせて読む手元の DB。読み取り専用で開く    |
+| `table`        | `string`   | 読むテーブル                                 |
+| `columns`      | `string[]` | 読む列。省略するとすべての列                 |
+
+結果の `ReadRowsResult` は次の形です。
+
+| 欄        | 型                  | 意味                                                                                                                                                     |
+| --------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sources` | `ReadRowsSource[]`  | 読もうとしたソース。`{ path, clientId, ok, error? }` で、`clientId` は NAS 上のコピーならファイル名から取った値、手元の DB なら `null`                   |
+| `rows`    | `ReadRowsVersion[]` | ソースごとの、主キーごとのバージョン。`{ id, values, deleted, source }` で、`deleted` が真なら削除のバージョンで、`values` は空。`source` はソースのパス |
+| `latest`  | `ReadRowsLatest[]`  | 全部のソースを併合したときに、主キーごとに勝つバージョン。`{ id, values, deleted }` で、主キーの順に並ぶ。勝ち負けは同期と同じ規則で決める               |
+
+- NAS 上のコピーは、同期と同じく一時フォルダへ写し、整合性を検査してから読みます。NAS にも手元の DB にも書きません。
+- 読めなかったソース、同期の形式が違うソース、そのテーブルや列が無いソースは、`ok: false` と理由を返し、`rows` と `latest` には入れません。
+- 統合で隠れているかどうかは返しません。それは各クライアントのユーザーテーブルへの反映の結果で、コピーには無いからです。
+- 結果は呼んだ時点のスナップショットです。まだ NAS にコピーを置いていないクライアントの行と、`localDbPaths` に渡していない DB の行は入りません。
+- 「どのクライアントでも使われていない」と判断するのはアプリケーションです。全部のソースが `ok` のときだけ判断する、猶予を置く、などはアプリケーションが決めてください。
+- 戻り値の形は公開の契約で、変えるときは CHANGELOG で知らせます。NAS 上のコピーのファイル形式は契約ではないので、コピーを直接読まずにこの関数を使ってください。
+
 ### `SyncInstance`
 
 `setupSync` が返すオブジェクトです。

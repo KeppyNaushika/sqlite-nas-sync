@@ -469,11 +469,19 @@ export async function consolidate(
   }
 }
 
+// 公開API: 他のクライアントの行を読む
+export { readRows } from './read-rows'
+
 // 公開API: 同期の仕組みを取り除く
 export { REMOVE_SYNC_QUERY, removeSync } from './teardown'
 
 // 公開型のre-export
 export type {
+  ReadRowsOptions,
+  ReadRowsResult,
+  ReadRowsSource,
+  ReadRowsVersion,
+  ReadRowsLatest,
   ConsolidateConfig,
   ConsolidateResult,
   TableConfig,
