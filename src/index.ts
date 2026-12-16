@@ -50,6 +50,7 @@ import {
   SyncEvent,
   SyncEventCallback,
   SyncWarning,
+  SyncWarningCode,
   DEFAULTS,
 } from './types'
 import { discoverTables, validateDatabase } from './validator'
@@ -175,6 +176,23 @@ function prepareDatabase(
   return { tables, setupWarnings, instanceId, resolvedConfig }
 }
 
+/** `setTimeout` が待てる最長のミリ秒。これを超えると Node.js は 1 ミリ秒で呼ぶ */
+const MAX_DELAY_MS = 2 ** 31 - 1
+
+/** 間隔と待ちの長さを調べる。0 以上（`allowZero` でなければ正）で、{@link MAX_DELAY_MS} 以下の有限の数 */
+function assertDelay(name: string, value: number, allowZero: boolean): void {
+  if (
+    !Number.isFinite(value) ||
+    value < 0 ||
+    (!allowZero && value === 0) ||
+    value > MAX_DELAY_MS
+  ) {
+    throw new Error(
+      `${name} must be a ${allowZero ? 'non-negative' : 'positive'} finite number of milliseconds up to ${MAX_DELAY_MS} (got ${String(value)})`
+    )
+  }
+}
+
 /**
  * 同期インスタンスを作成する。
  *
@@ -216,6 +234,9 @@ function prepareDatabase(
  */
 export function setupSync(config: SyncConfig): SyncInstance {
   const primaryKey = config.primaryKey ?? DEFAULTS.primaryKey
+  if (config.intervalMs !== undefined) {
+    assertDelay('intervalMs', config.intervalMs, false)
+  }
 
   // ローカルDB接続
   const db = new Database(config.dbPath)
@@ -275,8 +296,10 @@ export function setupSync(config: SyncConfig): SyncInstance {
   /** 同期を1回実行する。呼ぶのは同期が実行中でないときだけ */
   async function runSync(): Promise<SyncResult> {
     isSyncing = true
-    emit('sync:start')
     const running = (async (): Promise<SyncResult> => {
+      // 下で `currentSync` に入れてから知らせる。受け手が `syncNow()` を呼ぶと、この回の終わりを待つ
+      await Promise.resolve()
+      emit('sync:start')
       try {
         const result = await performSync(db, resolvedConfig, tables, runtime)
         // `setupSync` で気づいたことは、最初の1回の結果に載せて持ち主へ渡す
@@ -314,15 +337,6 @@ export function setupSync(config: SyncConfig): SyncInstance {
           if (isRunning && !isClosed && timer === null) schedule(intervalMs)
         })
     }, delay)
-  }
-
-  /** 正の有限の数か。間隔と待ちの長さの検査に使う */
-  function assertDelay(name: string, value: number, allowZero: boolean): void {
-    if (!Number.isFinite(value) || value < 0 || (!allowZero && value === 0)) {
-      throw new Error(
-        `${name} must be a ${allowZero ? 'non-negative' : 'positive'} finite number of milliseconds (got ${String(value)})`
-      )
-    }
   }
 
   const instance: SyncInstance = {
@@ -421,6 +435,20 @@ export function setupSync(config: SyncConfig): SyncInstance {
 // 公開API: テーブル自動検出
 export { discoverTables } from './validator'
 
+/** {@link consolidate} の結果に1つでもあれば、同期の表を取り除かない警告 */
+const INCOMPLETE_CODES: ReadonlySet<SyncWarningCode> = new Set<SyncWarningCode>(
+  [
+    'remoteUnreadable',
+    'remoteSchemaMismatch',
+    'remoteSkipped',
+    'tableSkipped',
+    'remoteSyncFailed',
+    'rebuildDeferred',
+    'rebuildFailed',
+    'unplaceable',
+  ]
+)
+
 /**
  * NAS 上の全部のコピーを、同期に参加しない1つの DB にまとめる。
  *
@@ -455,13 +483,12 @@ export async function consolidate(
       consolidate: true,
     })
     result.warnings.unshift(...setupWarnings)
-    // 反映が見送られたか失敗したなら、ユーザーテーブルはまだ全部を写していない。
-    // ここで取り除くと、内部テーブルにしか無い版を失う
-    const applied = !result.warnings.some(
-      (entry) =>
-        entry.code === 'rebuildDeferred' || entry.code === 'rebuildFailed'
-    )
-    const removedSyncTables = removeSyncTables && applied
+    // 読めなかったコピーや置けなかった行があれば、ユーザーテーブルはまだ全部を写していない。
+    // ここで取り除くと、取り込めなかった版と内部テーブルにしか無い版を失う
+    const complete =
+      result.skippedRemotes.length === 0 &&
+      !result.warnings.some((entry) => INCOMPLETE_CODES.has(entry.code))
+    const removedSyncTables = removeSyncTables && complete
     if (removedSyncTables) removeSyncFrom(db)
     return { ...result, removedSyncTables }
   } finally {

@@ -29,7 +29,7 @@ import {
   rowsTableName,
   syncedColumns,
 } from './schema'
-import { rowsTriggerNames } from './triggers'
+import { conflictLookupStale, rowsTriggerNames } from './triggers'
 import { SqlValue, ValueOrdering } from './versions'
 import { SyncWarning } from '../types'
 import { warning } from '../warnings'
@@ -50,7 +50,7 @@ export interface UnrecordedTable {
 
 /** {@link findUnrecordedChanges} の結果。 */
 export interface UnrecordedReport {
-  /** トリガーが無かったか、列の形が変わった表 */
+  /** トリガーが無かったか、列の形か一意の索引が変わった表 */
   tables: Map<string, UnrecordedTable>
   warnings: SyncWarning[]
 }
@@ -58,16 +58,19 @@ export interface UnrecordedReport {
 /**
  * 記録できなかった変更を見つける。**DB は読むだけ**。
  *
- * 対象は、`_sns_rows_<表>` があって、トリガー4本のどれかが無いか、列の形が変わった表である。
+ * 対象は、`_sns_rows_<表>` があって、トリガー4本のどれかが無いか、列の形が変わったか、一意の索引が変わった表である。
  * 列の形が変わった表も、新しい列への書き込みはトリガーに載っていない。
+ * 一意の索引が変わった表では、`REPLACE` が新しい索引で消した行がトリガーに載っていない（設計書 §3.4.1）。
  * `_sns_rows_<表>` の列の形をそろえる前に呼ぶこと。最後に把握していた内容は、古い形の版から計算する。
  *
  * @param db 同期するローカル DB
  * @param specs 同期する表。名前は畳んだもの
+ * @param pending 反映していない取り込みのある表。内部テーブルを作る前に {@link readPendingTables} で読んだもの
  */
 export function findUnrecordedChanges(
   db: Database.Database,
-  specs: readonly RowsTableSpec[]
+  specs: readonly RowsTableSpec[],
+  pending: ReadonlySet<string>
 ): UnrecordedReport {
   const report: UnrecordedReport = { tables: new Map(), warnings: [] }
   const synced = specs
@@ -80,10 +83,12 @@ export function findUnrecordedChanges(
         .all() as { name: string }[]
     ).map((row) => row.name)
   )
+  const specByName = new Map(specs.map((spec) => [spec.name, spec]))
   const candidates = synced.filter(
     (name) =>
       rowsTriggerNames(name).some((trigger) => !triggers.has(trigger)) ||
-      shapeChanged(db, name)
+      shapeChanged(db, name) ||
+      lookupStale(db, specByName.get(name) as RowsTableSpec)
   )
   if (candidates.length === 0) return report
 
@@ -98,14 +103,13 @@ export function findUnrecordedChanges(
       report.warnings.push(
         warning(
           'unrecordedChangesSkipped',
-          `表 ${candidates.join(', ')} はトリガーが無かったが、最後に反映したときのスキーマを読めないので、その間の変更を記録しなかった: ${String(error)}`,
+          `表 ${candidates.join(', ')} はトリガーが記録しなかった変更があり得るが、最後に反映したときのスキーマを読めないので、その変更を記録しなかった: ${String(error)}`,
           { tables: candidates, reason: 'schemaUnreadable' }
         )
       )
       return report
     }
 
-    const pending = pendingTables(db)
     const eligible: string[] = []
     for (const name of candidates) {
       const blocked = [name, ...ancestorsOf(schemaDb, synced, name)].filter(
@@ -119,7 +123,7 @@ export function findUnrecordedChanges(
       report.warnings.push(
         warning(
           'unrecordedChangesSkipped',
-          `表 ${name} はトリガーが無かったが、表 ${blocked.join(', ')} に反映していない取り込みがあるので、トリガーの無かった間の変更を記録しなかった。その間の変更は戻ることがある`,
+          `表 ${name} はトリガーが記録しなかった変更があり得るが、表 ${blocked.join(', ')} に反映していない取り込みがあるので、その変更を記録しなかった。その変更は戻ることがある`,
           { tables: [name], reason: 'pendingImport', pendingTables: blocked }
         )
       )
@@ -141,7 +145,7 @@ export function findUnrecordedChanges(
           report.warnings.push(
             warning(
               'unrecordedChangesRecorded',
-              `表 ${name} はトリガーが無かったので、その間の変更を記録した（内容が変わった行と増えた行 ${table.changed.size} 行、消えた行 ${table.deleted.length} 行）`,
+              `表 ${name} でトリガーが記録しなかった変更を記録した（内容が変わった行と増えた行 ${table.changed.size} 行、消えた行 ${table.deleted.length} 行）`,
               {
                 table: name,
                 changed: table.changed.size,
@@ -157,6 +161,15 @@ export function findUnrecordedChanges(
     return report
   } finally {
     schemaDb.close()
+  }
+}
+
+/** 一意の索引の衝突を探すトリガーが古いか。表の形が読めないときは、ここでは決めない（トリガーを作るときに例外になる） */
+function lookupStale(db: Database.Database, spec: RowsTableSpec): boolean {
+  try {
+    return conflictLookupStale(db, spec)
+  } catch {
+    return false
   }
 }
 
@@ -204,8 +217,12 @@ function createLastSchema(
   }
 }
 
-/** 反映していない取り込みのある表。`_sns_pending` の無い DB では `_sns_dirty` で代える。 */
-function pendingTables(db: Database.Database): Set<string> {
+/**
+ * 反映していない取り込みのある表。`_sns_pending` の無い DB では `_sns_dirty` で代える。
+ *
+ * **内部テーブルを作る前に読むこと。** 作ったあとは、この版より前の DB でも空の `_sns_pending` があり、`_sns_dirty` で代えられない。
+ */
+export function readPendingTables(db: Database.Database): Set<string> {
   const source = tableExists(db, '_sns_pending')
     ? '_sns_pending'
     : tableExists(db, '_sns_dirty')

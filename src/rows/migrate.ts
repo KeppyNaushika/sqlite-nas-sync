@@ -65,7 +65,11 @@ import {
 } from './triggers'
 import { SqlValue } from './versions'
 import { hasTextAffinity, keyMatchSql } from './key-lookup'
-import { UnrecordedTable, findUnrecordedChanges } from './unrecorded'
+import {
+  UnrecordedTable,
+  findUnrecordedChanges,
+  readPendingTables,
+} from './unrecorded'
 import { SyncWarning } from '../types'
 import { warning } from '../warnings'
 
@@ -209,7 +213,9 @@ export function migrateToRows(
       }
     }
 
-    // 4. 案A の表を作る（`_sns_clock` の行・`_sns_tick` の行も）
+    // 4. 案A の表を作る（`_sns_clock` の行・`_sns_tick` の行も）。
+    //    反映していない取り込みのある表は、作る前に読む。作ると、この版より前の DB でも空の `_sns_pending` ができる
+    const pending = readPendingTables(db)
     const existed = new Map<string, boolean>()
     for (const spec of specs) {
       existed.set(spec.name, tableExists(db, rowsTableName(spec.name)))
@@ -221,7 +227,8 @@ export function migrateToRows(
     //      対象は前から `_sns_rows_<表>` があった表だけである。今作った表は、下の 5 がユーザーテーブルから写す
     const unrecorded = findUnrecordedChanges(
       db,
-      specs.filter((spec) => existed.get(spec.name) === true)
+      specs.filter((spec) => existed.get(spec.name) === true),
+      pending
     )
     result.warnings.push(...unrecorded.warnings)
 

@@ -155,6 +155,7 @@ export interface SyncConfig {
   primaryKey?: string
   /**
    * 定期sync間隔（ミリ秒）。{@link SyncInstance.start} で使用される。
+   * 正の数で、`2147483647` 以下でなければ例外になる。`setTimeout` はそれより長く待てない。
    * @defaultValue `30000`
    */
   intervalMs?: number
@@ -258,7 +259,8 @@ export interface ConsolidateConfig extends Omit<
   /**
    * まとめ終えたあとに、まとめ先の DB から同期の仕組みを取り除くか（`removeSync` と同じ）。
    *
-   * ユーザーテーブルへの反映が見送られたか失敗した回は、取り除かない。
+   * 取り込めなかったコピーか、ユーザーテーブルに置けなかった行がある回は、取り除かない。
+   * `skippedRemotes` が空でないか、警告 `remoteUnreadable`・`remoteSchemaMismatch`・`remoteSkipped`・`tableSkipped`・`remoteSyncFailed`・`rebuildDeferred`・`rebuildFailed`・`unplaceable` のどれかがある回である。
    * 取り除いたかどうかは {@link ConsolidateResult.removedSyncTables} で分かる。
    *
    * @defaultValue `false`
@@ -384,7 +386,7 @@ export interface SyncInstance {
    * 間隔は {@link SyncConfig.intervalMs} で、{@link setIntervalMs} で変えられる。
    * 既に始めていれば何もしない。
    *
-   * @throws 閉じたあとに呼んだ場合、`initialDelayMs` が 0 以上の有限の数でない場合
+   * @throws 閉じたあとに呼んだ場合、`initialDelayMs` が 0 以上 `2147483647` 以下の数でない場合
    */
   start(options?: { initialDelayMs?: number }): void
   /**
@@ -395,7 +397,7 @@ export interface SyncInstance {
    * 定期同期を始めていなければ、次に {@link start} したときの間隔になる。
    *
    * @param ms 新しい間隔（ミリ秒）
-   * @throws `ms` が正の有限の数でない場合
+   * @throws `ms` が `2147483647` 以下の正の数でない場合
    */
   setIntervalMs(ms: number): void
   /**
@@ -517,8 +519,8 @@ export interface ParentDeletedRecord {
  * | `addedColumnDefault` | `setupSync`: テーブルに増えた列が `NOT NULL` で、既定値が定数でない | `{ table, column }` |
  * | `tableRespelled` | `setupSync`: テーブル名の大文字と小文字だけが変わったので、内部テーブルの名前をそろえた | `{ table, previous }` |
  * | `rebuildFlagLeft` | 前回の同期がユーザーテーブルへの反映の途中で止まった印が残っていたので消した | なし |
- * | `unrecordedChangesRecorded` | `setupSync`: トリガーが無かったテーブルで、その間の変更を記録した | `{ table, changed, deleted }` |
- * | `unrecordedChangesSkipped` | `setupSync`: トリガーが無かったテーブルで、その間の変更を記録しなかった | `{ tables, reason, pendingTables? }` |
+ * | `unrecordedChangesRecorded` | `setupSync`: トリガーが無かったか古かったテーブルで、トリガーが記録しなかった変更を記録した | `{ table, changed, deleted }` |
+ * | `unrecordedChangesSkipped` | `setupSync`: トリガーが無かったか古かったテーブルで、トリガーが記録しなかった変更を記録しなかった | `{ tables, reason, pendingTables? }` |
  * | `invalidRetentionDays` | `changelogRetentionDays` が使えない値なので既定値に戻した | `{ configured, used }` |
  * | `restoredFromBackup` | ローカルの DB がバックアップから戻された形跡がある | `{ kind, local, copy }` |
  * | `copyUnreadable` | NAS 上の自分のコピーを読めず、バックアップから戻されたかを確かめられなかった | `{ path }` |
