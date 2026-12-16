@@ -246,6 +246,34 @@ export interface SyncConfig {
 }
 
 /**
+ * {@link consolidate} の設定。
+ *
+ * {@link SyncConfig} から、同期に参加するための `clientId`・`clientLabel`・`intervalMs`・
+ * `suppressIdleSync` を除き、`removeSyncTables` を足したもの。
+ */
+export interface ConsolidateConfig
+  extends Omit<
+    SyncConfig,
+    'clientId' | 'clientLabel' | 'intervalMs' | 'suppressIdleSync'
+  > {
+  /**
+   * まとめ終えたあとに、まとめ先の DB から同期の仕組みを取り除くか（`removeSync` と同じ）。
+   *
+   * ユーザーテーブルへの反映が見送られたか失敗した回は、取り除かない。
+   * 取り除いたかどうかは {@link ConsolidateResult.removedSyncTables} で分かる。
+   *
+   * @defaultValue `false`
+   */
+  removeSyncTables?: boolean
+}
+
+/** {@link consolidate} の結果。 */
+export interface ConsolidateResult extends SyncResult {
+  /** 同期の仕組みを取り除いたか */
+  removedSyncTables: boolean
+}
+
+/**
  * 1回の同期で実際に転送したファイルの回数と量（{@link SyncResult.transfers}）。
  *
  * {@link SyncConfig.suppressIdleSync} で転送を省けているかを確かめるために使う。

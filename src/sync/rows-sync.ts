@@ -135,6 +135,13 @@ export interface RowsSyncRuntime {
    * 検査器は設計書 §8.1 の判定8・10・13・20・21 をこれで当てる
    */
   hooks?: RowsRebuildHooks
+  /**
+   * まとめるための1回（`consolidate`）。
+   *
+   * 全部のコピーを読み位置によらず読み、自分のコピーを NAS に置かず、
+   * 復元の検出と `clientId` の取り合いの確認を行わない。NAS のフォルダが無ければ例外にする
+   */
+  consolidate?: boolean
 }
 
 /**
@@ -239,7 +246,7 @@ async function performRowsSyncWith(
 
   // (H) 取り込みより前に見る。取り込みが lamport を引き上げると証拠が消える
   let restored = false
-  if (!canSkipRestoreCheck(idle, selfStamp)) {
+  if (!state.consolidate && !canSkipRestoreCheck(idle, selfStamp)) {
     const hadCopy = existsSync(selfPath)
     const restore = await checkRestoreBeforeImport(localDb, location, worker)
     if (hadCopy) {
@@ -321,21 +328,34 @@ async function performRowsSyncWith(
    * ここで開いた写しを段階2 の取り込みまで持ち回る。
    * 隙間の判定と取り込みが同じ写しを読むので、途中で相手が書き直しても、隙間なしと見た相手から隙間のある中身を読むことは無い。
    * -------------------------------------------------------------- */
-  ensureDirectory(config.nasPath)
+  if (state.consolidate) {
+    // まとめるときは NAS に何も書かない。フォルダが無いのは、NAS がつながっていないか、
+    // パスの誤りなので、空の結果を返さずに知らせる
+    if (!existsSync(config.nasPath)) {
+      throw new Error(`nasPath のフォルダが無い: ${config.nasPath}`)
+    }
+  } else {
+    ensureDirectory(config.nasPath)
+  }
   const remoteClients = listRemoteClients(config.nasPath, config.clientId)
   // 写すかどうかは、写し始める前に全員ぶん決める。決め手はファイルの印（`stat`）と
   // 手元の読み位置で、どちらも段階1 のあいだは変わらない（読み位置を進めるのは段階2）。
   // 印は写すより前に見るので、写した中身より古いことはあっても新しいことは無い
   const plans = remoteClients.map((remote) => {
     const stamp = fileStamp(remote.filePath)
-    const lastSeenId = getSyncState(localDb, remote.clientId)
+    // まとめるときは読み位置を使わず、全部を読む
+    const lastSeenId = state.consolidate
+      ? null
+      : getSyncState(localDb, remote.clientId)
     return {
       remote,
       stamp,
       lastSeenId,
       // 前に読んだときと同じファイル・同じ読み位置。読んでも何も起きないことは
       // そのとき確かめてある（`readWouldBeNoOp`）ので、写さない
-      skipped: canSkipRemoteRead(idle, remote.clientId, stamp, lastSeenId),
+      skipped:
+        !state.consolidate &&
+        canSkipRemoteRead(idle, remote.clientId, stamp, lastSeenId),
     }
   })
   const opening = openPeerCopies(
@@ -377,6 +397,8 @@ async function performRowsSyncWith(
      * 段階 2
      * ------------------------------------------------------------ */
     const publish = async (): Promise<boolean> => {
+      // まとめるときは自分のコピーを置かない
+      if (state.consolidate) return true
       const fingerprint = localPushFingerprint(localDb, schemaVersion)
       const skip = canSkipPush(idle, {
         fingerprint,
