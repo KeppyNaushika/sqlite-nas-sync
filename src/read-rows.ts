@@ -8,6 +8,7 @@
  *
  * @module read-rows
  */
+import { existsSync } from 'fs'
 import Database from 'better-sqlite3'
 import {
   ReadRowsLatest,
@@ -43,10 +44,16 @@ interface ColumnInfo {
  *
  * 結果は呼んだ時点のスナップショットである。まだコピーを NAS に置いていないクライアントの行と、
  * `localDbPaths` に渡していない DB の行は入らない。
+ *
+ * @throws `nasPath` のフォルダが無い場合。NAS がつながっていないか、パスが違う。
+ * 空の結果を返すと、他のクライアントの行が無いのか読めなかったのかを区別できない
  */
 export async function readRows(
   options: ReadRowsOptions
 ): Promise<ReadRowsResult> {
+  if (!existsSync(options.nasPath)) {
+    throw new Error(`nasPath のフォルダが無い: ${options.nasPath}`)
+  }
   const sources: ReadRowsSource[] = []
   const rows: ReadRowsVersion[] = []
   const perSource: { path: string; versions: Map<string, SourceVersion> }[] = []

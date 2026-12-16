@@ -139,6 +139,30 @@ describe('consolidate', () => {
     expect(objects(target)).toEqual(['notes'])
   })
 
+  it('読めないコピーがあれば、removeSyncTables でも同期の仕組みを残す', async () => {
+    const a = client('a.sqlite', 'a')
+    write(
+      a.dbPath,
+      `INSERT INTO notes VALUES ('n1', 'a の行', '2026-01-01T00:00:00.000Z')`
+    )
+    await a.instance.syncNow()
+    // 書き込み途中か壊れたコピー。そのクライアントの行は、まとめた DB に入らない
+    fs.writeFileSync(path.join(nasDir, 'client-broken.sqlite'), 'not a db')
+
+    const target = createDb('merged.sqlite')
+    const result = await consolidate({
+      dbPath: target,
+      nasPath: nasDir,
+      removeSyncTables: true,
+    })
+    expect(result.warnings.map((entry) => entry.code)).toContain(
+      'remoteUnreadable'
+    )
+    expect(result.removedSyncTables).toBe(false)
+    expect(titles(target)).toEqual([['n1', 'a の行']])
+    expect(objects(target)).toContain('_sns_rows_notes')
+  })
+
   it('まとめ先にあった行も1つのクライアントの内容としてまとめ、繰り返しても全部を読む', async () => {
     const a = client('a.sqlite', 'a')
     write(

@@ -165,4 +165,36 @@ describe('同期の呼び方', () => {
     )
     expect(instance.getStatus().isRunning).toBe(false)
   })
+
+  it('setTimeout が待てる長さ（2^31-1 ミリ秒）を超える値は例外になる', async () => {
+    // 超えた値を Node.js は 1 ミリ秒として扱うので、同期が休みなく続く
+    const tooLong = 2 ** 31
+    expect(() => open(tooLong)).toThrow('intervalMs')
+    sync = null
+
+    const instance = open()
+    expect(() => instance.setIntervalMs(tooLong)).toThrow('intervalMs')
+    expect(() => instance.start({ initialDelayMs: tooLong })).toThrow(
+      'initialDelayMs'
+    )
+    instance.setIntervalMs(2 ** 31 - 1)
+    expect(instance.getStatus().isRunning).toBe(false)
+  })
+
+  it('sync:start の受け手が syncNow を呼んでも、同期は重ならない', async () => {
+    const instance = open()
+    const seen = watch(instance)
+    const nested: Promise<unknown>[] = []
+    instance.on('sync:start', () => {
+      if (seen.starts === 1) nested.push(instance.syncNow())
+    })
+
+    await instance.syncNow()
+    await Promise.all(nested)
+
+    expect(seen.starts).toBe(2)
+    expect(seen.completes).toBe(2)
+    expect(seen.errors).toEqual([])
+    expect(seen.overlap).toBe(false)
+  })
 })

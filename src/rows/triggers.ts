@@ -908,6 +908,30 @@ export function allRowsTriggerNames(table: string): string[] {
   return [...rowsTriggerNames(table), ...replacedTriggerNames(table)]
 }
 
+/**
+ * 一意の索引で衝突する行を探す2本のトリガーが、今の一意の索引と合っていないか（§3.4.1）。
+ *
+ * トリガーを作ったあとで一意の索引を足すか落とすと、トリガーは古い索引で衝突を探し続ける。
+ * その間に `REPLACE` が新しい索引で消した行は記録されない。
+ * 2本とも無い表は `false` を返す。無いことは {@link rowsTriggerNames} の有無で見る。
+ */
+export function conflictLookupStale(
+  db: Database.Database,
+  table: RowsTableSpec
+): boolean {
+  const parts = readParts(db, table)
+  const expected = [beforeInsertTrigger(parts), beforeUpdateTrigger(parts)]
+  const read = db.prepare(
+    `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ? COLLATE NOCASE`
+  )
+  return replacedTriggerNames(table.name)
+    .slice(0, expected.length)
+    .some((name, at) => {
+      const current = read.get(name) as { sql: string | null } | undefined
+      return current !== undefined && current.sql !== expected[at]
+    })
+}
+
 /** 1つの表に付くトリガーの SQL（{@link allRowsTriggerNames} と同じ順）。 */
 function rowsTriggerSql(parts: TableParts): string[] {
   return [

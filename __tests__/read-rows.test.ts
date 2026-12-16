@@ -171,4 +171,16 @@ describe('readRows', () => {
     )
     expect(fs.existsSync(missing)).toBe(false)
   })
+
+  it('nasPath のフォルダが無ければ例外にする', async () => {
+    // 空の結果を返すと、手元の DB だけが ok になり、他のクライアントの行が無いように見える
+    const { dbPath } = client('a')
+    await expect(
+      readRows({
+        nasPath: path.join(testDir, 'unmounted'),
+        localDbPaths: [dbPath],
+        table: 'notes',
+      })
+    ).rejects.toThrow('nasPath')
+  })
 })

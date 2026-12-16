@@ -545,4 +545,97 @@ describe('記録できなかった変更（付則5）', () => {
     await a.close()
     await b.close()
   })
+
+  it('_sns_pending の無い前の版の DB では、_sns_dirty を反映していない取り込みとして見る', async () => {
+    createBoth(`CREATE TABLE t ${T_COLUMNS}`)
+    let a = open(pathA, 'a')
+    const b = open(pathB, 'b')
+    write(pathA, (db) => {
+      db.prepare(`INSERT INTO t VALUES ('1', 'x', ?)`).run(now())
+    })
+    await syncRounds(a, b)
+    write(pathB, (db) => {
+      db.prepare(`INSERT INTO t VALUES ('2', 'remote', ?)`).run(now())
+    })
+    await b.syncNow()
+    await a.close()
+
+    // a が b の行を取り込んだが、反映する前にプロセスが終わった、0.22 の DB を作る。
+    // 0.22 には `_sns_pending` も `_sns_schema` も無く、取り込みは `_sns_dirty` に載る
+    const remote = read(pathB, `SELECT * FROM _sns_rows_t WHERE id = '2'`)[0]
+    write(pathA, (db) => {
+      const columns = Object.keys(remote)
+      db.prepare(
+        `INSERT INTO _sns_rows_t (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
+      ).run(...Object.values(remote))
+      db.prepare(
+        `INSERT INTO _sns_dirty (tableName) VALUES ('t') ON CONFLICT DO NOTHING`
+      ).run()
+      db.exec(`DROP TABLE _sns_pending`)
+      db.exec(`DROP TABLE _sns_schema`)
+    })
+
+    const result = await recreateOnA(a, b, (db) => {
+      rebuildT(db, T_COLUMNS, `INSERT INTO t_new SELECT * FROM t`)
+    })
+    a = result.a
+
+    // ユーザーテーブルに無い取り込んだ行を、作り直しの間に消した行として記録しない
+    const expected = [
+      { id: '1', v: 'x' },
+      { id: '2', v: 'remote' },
+    ]
+    expect(read(pathA, `SELECT id, v FROM t ORDER BY id`)).toEqual(expected)
+    expect(read(pathB, `SELECT id, v FROM t ORDER BY id`)).toEqual(expected)
+    expect(result.first.warnings.map((warning) => warning.code)).toContain(
+      'unrecordedChangesSkipped'
+    )
+    await a.close()
+    await b.close()
+  })
+
+  it('閉じている間に UNIQUE インデックスを足し、それで REPLACE が消した行も削除として記録する', async () => {
+    const ddl = `CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, updatedAt TEXT NOT NULL)`
+    createBoth(ddl)
+    let a = open(pathA, 'a')
+    const b = open(pathB, 'b')
+    write(pathA, (db) => {
+      db.prepare(`INSERT INTO t VALUES ('a', 'x', ?)`).run(now())
+    })
+    await syncRounds(a, b)
+    await a.close()
+
+    // トリガーは残っているが、衝突を探すのは作ったときの一意のインデックスだけである。
+    // `recursive_triggers` を有効にしない接続で書くので、REPLACE の削除では削除のトリガーが動かない
+    const plain = new Database(pathA)
+    try {
+      plain.exec(`CREATE UNIQUE INDEX t_email ON t(email)`)
+      plain.prepare(`INSERT OR REPLACE INTO t VALUES ('b', 'x', ?)`).run(now())
+    } finally {
+      plain.close()
+    }
+    write(pathB, (db) => db.exec(`CREATE UNIQUE INDEX t_email ON t(email)`))
+    a = open(pathA, 'a')
+    const first = await a.syncNow()
+    await syncRounds(a, b)
+
+    expect(first.warnings.map((warning) => warning.code)).toEqual([
+      'unrecordedChangesRecorded',
+    ])
+    expect(read(pathA, `SELECT recordId FROM _tombstone`)).toEqual([
+      { recordId: 'a' },
+    ])
+    // 削除が届いていれば、b の email を変えても a は戻らない
+    write(pathB, (db) => {
+      db.prepare(`UPDATE t SET email = 'y', updatedAt = ? WHERE id = 'b'`).run(
+        now()
+      )
+    })
+    await syncRounds(a, b)
+    const expected = [{ id: 'b', email: 'y' }]
+    expect(read(pathA, `SELECT id, email FROM t ORDER BY id`)).toEqual(expected)
+    expect(read(pathB, `SELECT id, email FROM t ORDER BY id`)).toEqual(expected)
+    await a.close()
+    await b.close()
+  })
 })
